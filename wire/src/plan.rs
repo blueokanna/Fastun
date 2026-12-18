@@ -2019,9 +2019,26 @@ mod tests {
             let views = [Packet::new(&whole).with_checksum(checksum).with_gso(gso), Packet::new(&whole).with_checksum(checksum)];
             let splits = views.map(|view| Split::new(&view, head, piece));
             let pieces = [splits[0].view(), splits[1].view()];
-            for device in [bare(), takes(Prefix::TunHdr { family: Some(BSD) }, false, false, false), virtio(false, false)] {
-                let (expected, cut) = (planned(&device, &views), planned(&device, &pieces));
-                prop_assert_eq!(every_write(&cut, &pieces), every_write(&expected, &views));
+            let mut whole_plan = Plan::new();
+            let mut pieces_plan = Plan::new();
+            for (device, software_cut) in [
+                (bare(), true),
+                (takes(Prefix::TunHdr { family: Some(BSD) }, false, false, false), true),
+                (virtio(false, false), !tcp),
+            ] {
+                let expected = whole_plan.plan(&device, &views);
+                let split = pieces_plan.plan_parts(&device, &pieces);
+                if software_cut && length.div_ceil(size) + 1 > whole_plan.limits().max_writes {
+                    let error = invalid("the transmit batch exceeds the device write limit");
+                    prop_assert_eq!(expected, Err(error));
+                    prop_assert_eq!(split, Err(error));
+                    prop_assert_eq!(whole_plan.writes(&views).count(), 0);
+                    prop_assert_eq!(pieces_plan.writes(&pieces).count(), 0);
+                } else {
+                    expected.unwrap();
+                    split.unwrap();
+                    prop_assert_eq!(every_write(&pieces_plan, &pieces), every_write(&whole_plan, &views));
+                }
             }
         }
     }
