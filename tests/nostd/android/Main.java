@@ -23,16 +23,33 @@ import java.util.concurrent.TimeUnit;
 /** A single local VPN session in a disposable emulator. Only this package uses the VPN. */
 public final class Main extends Activity {
     private static final String TAG = "FastunVPN";
+    private static final int VPN_CONSENT = 1;
     private static native int echo(int fd);
     static { System.loadLibrary("fastun_nostd_test"); }
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         if (state != null) return;
-        if (VpnService.prepare(this) != null) {
-            Log.e(TAG, "FAIL missing VPN consent");
-            return;
+        Intent consent = VpnService.prepare(this);
+        if (consent == null) {
+            startVpn();
+        } else {
+            startActivityForResult(consent, VPN_CONSENT);
         }
+    }
+
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request == VPN_CONSENT) {
+            if (result == RESULT_OK) {
+                startVpn();
+            } else {
+                Log.e(TAG, "FAIL VPN consent was denied");
+            }
+        }
+    }
+
+    private void startVpn() {
         startService(new Intent(this, Loop.class));
     }
 

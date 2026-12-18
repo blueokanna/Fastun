@@ -105,19 +105,25 @@ cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo check --locked --manifest-path fuzz/Cargo.toml
 ```
 
-The ignored suites create interfaces and modify routes. Run them serially on a dedicated host or VM with the required privileges. On Linux, install `iproute2` and enable IPv4 and IPv6 forwarding for the kernel comparison tests.
+The ignored suites create interfaces and modify routes. Run them serially on a dedicated host or VM with the required privileges. On Linux, CI uses a private network namespace with IPv4 and IPv6 forwarding enabled and a private sysfs mount for interface statistics. Install `iproute2` to run the Linux suites.
 
 ```sh
 cargo test --locked -p fastun --no-default-features --features alloc --test native -- --ignored --test-threads=1
 cargo test --locked -p fastun --all-features --test native --test device --test tap --test kernel -- --ignored --test-threads=1
 ```
 
-The [Android test app](tests/nostd/android/Main.java) passes a `VpnService` descriptor to the [Rust library](tests/nostd/src/vpn.rs), verifies IPv4 and IPv6 UDP replies and waits for the VPN to close. The [emulator script](.github/scripts/android.sh) runs the app under its own UID with SELinux enforcing. The Android 15 x86-64 image runs ARM64 app libraries through its native bridge. Privileged TUN and TAP tests run in a private network namespace, including 32-bit tests linked with static Bionic.
+The [Android test app](tests/nostd/android/Main.java) requests authorization through Android's VPN confirmation dialog, passes a `VpnService` descriptor to the [Rust library](tests/nostd/src/vpn.rs), verifies IPv4 and IPv6 UDP replies and waits for the VPN to close. The [emulator script](.github/scripts/android.sh) runs the app under its own UID with SELinux enforcing. The Android 15 x86-64 image runs ARM64 app libraries through its native bridge. Privileged TUN and TAP tests run in a private network namespace, including 32-bit tests linked with static Bionic.
 
 On Windows, set `FASTUN_WINTUN` to the absolute DLL path and select `--test windows`. The [CI workflow](.github/workflows/ci.yml) lists the driver versions, platform checks and test commands.
 
 For throughput and latency measurements, build `cargo build --release -p fastun-bench`. Start `fastun-reflect pass` or `fastun-reflect split`, run `fastun-load serve 10.80.0.1` and direct `up`, `down`, `udp` or `echo` to `10.80.0.2`. Record the kernel, CPU, MTU, queue count, packet sizes and negotiated offloads with each result.
 
+## Publishing
+
+`cargo package --locked -p fastun-wire -p fastun` builds and verifies both archives. A tag matching the workspace version, such as `v0.1.0`, publishes `fastun-wire` before `fastun` after CI passes on that commit on `main`.
+
+The first upload of each crate uses the `CRATES_IO_BOOTSTRAP_TOKEN` secret in the `crates-io` GitHub environment. Give the token permission to publish new crates. For later versions, configure Trusted Publishing on both crates with the workflow `publish.yml` and the environment `crates-io`. Remove the bootstrap secret and revoke the token after both initial uploads. [Release workflow](.github/workflows/publish.yml) · [Trusted Publishing documentation](https://crates.io/docs/trusted-publishing/)
+
 ## License
 
-Fastun is licensed under the [Apache License 2.0](LICENSE).
+Fastun is licensed under the Apache License 2.0. The `fastun-wire` package includes the original source notice. [License](LICENSE) · [Original notice](wire/THIRD-PARTY-NOTICES)

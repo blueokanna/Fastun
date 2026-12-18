@@ -6,6 +6,10 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 defaults:
   run:
     shell: bash
@@ -23,40 +27,94 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Rust
         run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
       - name: Check release tag
         run: |
-          version="$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[] | select(.name == "fastun") | .version')"
-          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
-            echo "::error::the tag is $GITHUB_REF_NAME and fastun is at $version"
-            exit 1
-          fi
+          metadata=$(cargo metadata --no-deps --format-version 1 --locked)
+          for crate in fastun-wire fastun; do
+            version=$(jq -er --arg name "$crate" '.packages[] | select(.name == $name) | .version' <<< "$metadata")
+            if [[ $GITHUB_REF_NAME != "v$version" ]]; then
+              echo "::error::the tag is $GITHUB_REF_NAME and $crate is at $version"
+              exit 1
+            fi
+          done
       - name: The tests passed on the tagged commit
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          passed="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --event push --commit "$GITHUB_SHA" \
+          passed="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch main --event push --commit "$GITHUB_SHA" \
             --json conclusion --jq 'map(select(.conclusion == "success")) | length')"
           if [ "$passed" = 0 ]; then
             echo "::error::no run of ci.yml has passed on $GITHUB_SHA; push it to main and let the tests pass first"
             exit 1
           fi
+      - name: Verify both crates as a workspace release
+        run: cargo package --locked -p fastun-wire -p fastun --target-dir "$RUNNER_TEMP/fastun-packages"
+      - name: Determine which crates need publishing
+        id: registry
+        run: |
+          status() {
+            curl --silent --show-error --retry 3 --connect-timeout 10 --max-time 30 \
+              --header "User-Agent: fastun-publish (https://github.com/$GITHUB_REPOSITORY)" \
+              --output "$RUNNER_TEMP/fastun-registry.json" --write-out '%{http_code}' \
+              "https://crates.io/api/v1/crates/$1"
+          }
+
+          for crate in fastun-wire fastun; do
+            code=$(status "$crate/${GITHUB_REF_NAME#v}")
+            case "$code" in
+              200)
+                if ! jq -e '.version.yanked == false' "$RUNNER_TEMP/fastun-registry.json" >/dev/null; then
+                  echo "::error::$crate $GITHUB_REF_NAME is already published and yanked"
+                  exit 1
+                fi
+                mode=published
+                ;;
+              404)
+                code=$(status "$crate")
+                case "$code" in
+                  200) mode=trusted ;;
+                  404) mode=first ;;
+                  *) echo "::error::crates.io answered $code for $crate"; exit 1 ;;
+                esac
+                ;;
+              *) echo "::error::crates.io answered $code for $crate $GITHUB_REF_NAME"; exit 1 ;;
+            esac
+            echo "${crate//-/_}=$mode" >> "$GITHUB_OUTPUT"
+            echo "$crate $GITHUB_REF_NAME: $mode"
+          done
+      - name: Confirm first-publish credentials
+        if: steps.registry.outputs.fastun_wire == 'first' || steps.registry.outputs.fastun == 'first'
+        env:
+          BOOTSTRAP_TOKEN: ${{ secrets.CRATES_IO_BOOTSTRAP_TOKEN }}
+        run: |
+          if [[ -z $BOOTSTRAP_TOKEN ]]; then
+            echo '::error::first publication requires CRATES_IO_BOOTSTRAP_TOKEN in the crates-io environment'
+            exit 1
+          fi
       - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        if: steps.registry.outputs.fastun_wire == 'trusted' || steps.registry.outputs.fastun == 'trusted'
         id: auth
       - name: Publish
         env:
-          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          WIRE_MODE: ${{ steps.registry.outputs.fastun_wire }}
+          FASTUN_MODE: ${{ steps.registry.outputs.fastun }}
+          BOOTSTRAP_TOKEN: ${{ secrets.CRATES_IO_BOOTSTRAP_TOKEN }}
+          TRUSTED_TOKEN: ${{ steps.auth.outputs.token }}
         run: |
-          metadata="$(cargo metadata --no-deps --format-version 1 --locked)"
-          for crate in fastun-wire fastun; do
-            version="$(jq -r --arg crate "$crate" '.packages[] | select(.name == $crate) | .version' <<< "$metadata")"
-            status="$(curl --silent --output /dev/null --write-out '%{http_code}' \
-              --header "User-Agent: fastun-publish (https://github.com/$GITHUB_REPOSITORY)" \
-              "https://crates.io/api/v1/crates/$crate/$version")"
-            case "$status" in
-              200) echo "$crate $version is on crates.io already" ;;
-              404) cargo publish --locked -p "$crate" ;;
-              *) echo "::error::crates.io answered $status for $crate $version"; exit 1 ;;
+          publish() {
+            local crate=$1 mode=$2
+            case "$mode" in
+              published) return 0 ;;
+              first) CARGO_REGISTRY_TOKEN="$BOOTSTRAP_TOKEN" cargo publish --locked -p "$crate" ;;
+              trusted) CARGO_REGISTRY_TOKEN="$TRUSTED_TOKEN" cargo publish --locked -p "$crate" ;;
+              *) echo "::error::invalid publishing mode for $crate"; return 1 ;;
             esac
-          done
+          }
+
+          # Cargo waits for the published version to appear in the index before returning.
+          publish fastun-wire "$WIRE_MODE"
+          publish fastun "$FASTUN_MODE"

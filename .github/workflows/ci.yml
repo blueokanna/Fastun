@@ -51,12 +51,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - run: cargo test --workspace --all-features --locked
       - run: cargo check -p fastun --locked
+      - name: Linux test namespace
+        if: runner.os == 'Linux'
+        run: |
+          config='target."cfg(target_os = \"linux\")".runner = ["sudo", "--", "unshare", "--net", "--mount", "--propagation", "private", "bash", ".github/scripts/linux-guest.sh"]'
+          echo "FASTUN_LINUX_RUNNER=$config" >> "$GITHUB_ENV"
       - name: Linux synchronous devices without std
         if: runner.os == 'Linux'
         run: |
           cargo test --locked -p fastun --no-default-features --features alloc --lib
           cargo test --locked -p fastun --no-default-features --features alloc \
-            --config 'target."cfg(target_os = \"linux\")".runner = ["sudo", "--"]' \
+            --config "$FASTUN_LINUX_RUNNER" \
             --test native -- --ignored --test-threads=1
       - name: Standalone Linux device test without the Rust test harness
         if: runner.os == 'Linux'
@@ -65,15 +70,13 @@ jobs:
           host=$(rustc -vV | sed -n 's/^host: //p')
           cargo +nightly-2026-11-08 build --manifest-path tests/nostd/Cargo.toml --locked \
             -Zbuild-std=core,alloc --target "$host" --release
-          sudo timeout 30 "tests/nostd/target/$host/release/fastun-nostd-test"
-      - name: Enable forwarding for kernel tests
-        if: runner.os == 'Linux'
-        run: sudo sysctl -w net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1
+          sudo -- unshare --net --mount --propagation private bash .github/scripts/linux-guest.sh \
+            timeout 30 "tests/nostd/target/$host/release/fastun-nostd-test"
       - name: Linux TUN and TAP
         if: runner.os == 'Linux'
         run: >
           cargo test --locked -p fastun --all-features
-          --config 'target."cfg(target_os = \"linux\")".runner = ["sudo", "--"]'
+          --config "$FASTUN_LINUX_RUNNER"
           --test native --test device --test tap --test kernel -- --ignored --test-threads=1
       - name: macOS utun and feth
         if: runner.os == 'macOS'

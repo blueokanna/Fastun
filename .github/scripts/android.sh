@@ -12,7 +12,15 @@ sudo chown "$USER" /dev/kvm
 emulator -avd fastun35 -port 5554 -no-snapshot -no-window -no-audio -no-boot-anim \
   -gpu swiftshader_indirect -cores 4 -memory 3072 -no-metrics > "$RUNNER_TEMP/emulator.log" 2>&1 &
 pid=$!
-trap 'kill "$pid" 2>/dev/null || true' EXIT
+cleanup() {
+  local status=$?
+  if (( status != 0 )); then
+    tail -n 120 "$RUNNER_TEMP/emulator.log" || true
+  fi
+  kill "$pid" 2>/dev/null || true
+  exit "$status"
+}
+trap cleanup EXIT
 timeout 180 adb wait-for-device
 timeout 180 adb shell 'until [ "$(getprop sys.boot_completed)" = 1 ]; do sleep 1; done'
 python3 .github/scripts/android-vpn.py

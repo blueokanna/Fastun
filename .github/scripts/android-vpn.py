@@ -2,9 +2,11 @@
 
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import time
+import xml.etree.ElementTree as ET
 import zipfile
 
 
@@ -51,11 +53,13 @@ def build(directory):
 
 
 def verify():
-    # Only the local test package has permission to use this VPN. Android assigns its UID.
-    adb("shell", "cmd", "appops", "set", package, "ACTIVATE_VPN", "allow")
+    adb("shell", "input", "keyevent", "KEYCODE_WAKEUP")
+    adb("shell", "wm", "dismiss-keyguard")
     adb("shell", "am", "start", "-W", "-n", package + "/.Main")
     pid = adb("shell", "pidof", "-s", package)
-    deadline = time.monotonic() + 35
+    deadline = time.monotonic() + 60
+    consent_tapped = False
+    logs = ""
     while time.monotonic() < deadline:
         logs = adb("logcat", "-d", "--pid=" + pid, "-s", "FastunVPN", "AndroidRuntime")
         if "PASS uid=" in logs:
@@ -63,8 +67,30 @@ def verify():
             return
         if "FAIL" in logs or "FATAL EXCEPTION" in logs:
             break
+        if not consent_tapped:
+            consent_tapped = grant_consent()
         time.sleep(0.5)
     raise RuntimeError(f"VPN test failed on {abi}\n{logs}")
+
+
+def grant_consent():
+    # Operate only on the system VPN dialog in the disposable test emulator.
+    activity = adb("shell", "dumpsys", "activity", "activities")
+    if not re.search(r"topResumedActivity=.* (?:com\.android|com\.google\.android)\.vpndialogs/", activity):
+        return False
+    path = "/data/local/tmp/fastun-vpn-window.xml"
+    if path not in adb("shell", "uiautomator", "dump", path):
+        return False
+    window = ET.fromstring(adb("exec-out", "cat", path))
+    for node in window.iter("node"):
+        if node.get("package") not in {"com.android.vpndialogs", "com.google.android.vpndialogs"}:
+            continue
+        if node.get("resource-id") != "android:id/button1" or node.get("enabled") != "true":
+            continue
+        x1, y1, x2, y2 = map(int, re.findall(r"\d+", node.attrib["bounds"]))
+        adb("shell", "input", "tap", str((x1 + x2) // 2), str((y1 + y2) // 2))
+        return True
+    return False
 
 
 if __name__ == "__main__":

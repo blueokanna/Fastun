@@ -105,19 +105,25 @@ cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo check --locked --manifest-path fuzz/Cargo.toml
 ```
 
-默认忽略的集成测试会创建接口并修改路由，应在具备相应权限的专用主机或虚拟机内串行运行。在 Linux 上需安装 `iproute2`，并为内核对照测试开启 IPv4 和 IPv6 转发。
+默认忽略的集成测试会创建接口并修改路由，应在具备相应权限的专用主机或虚拟机内串行运行。Linux CI 在独立网络命名空间中开启 IPv4 和 IPv6 转发，并挂载该命名空间的 sysfs 供接口统计使用。本地运行 Linux 测试需安装 `iproute2`。
 
 ```sh
 cargo test --locked -p fastun --no-default-features --features alloc --test native -- --ignored --test-threads=1
 cargo test --locked -p fastun --all-features --test native --test device --test tap --test kernel -- --ignored --test-threads=1
 ```
 
-[Android 测试应用](tests/nostd/android/Main.java) 将 `VpnService` 描述符交给 [Rust 动态库](tests/nostd/src/vpn.rs)，校验 IPv4 和 IPv6 的 UDP 回包，并确认释放描述符后 VPN 已关闭。[模拟器脚本](.github/scripts/android.sh) 在 SELinux 强制模式下以普通应用身份运行该测试。Android 15 的 x86-64 镜像通过系统的原生桥转译 ARM64 动态库。特权 TUN 和 TAP 测试在独立网络命名空间中运行，覆盖静态链接 Bionic 的 32 位程序。
+[Android 测试应用](tests/nostd/android/Main.java) 通过系统对话框获取 VPN 授权，再将 `VpnService` 描述符交给 [Rust 动态库](tests/nostd/src/vpn.rs)，校验 IPv4 和 IPv6 的 UDP 回包，并确认释放描述符后 VPN 已关闭。[模拟器脚本](.github/scripts/android.sh) 在 SELinux 强制模式下以普通应用身份运行该测试。Android 15 的 x86-64 镜像通过系统的原生桥转译 ARM64 动态库。特权 TUN 和 TAP 测试在独立网络命名空间中运行，覆盖静态链接 Bionic 的 32 位程序。
 
 在 Windows 上，将 `FASTUN_WINTUN` 设为 DLL 的绝对路径，选择 `--test windows`。各平台的驱动版本、构建检查与测试命令见 [CI 配置](.github/workflows/ci.yml)。
 
 使用 `cargo build --release -p fastun-bench` 构建测量工具。启动 `fastun-reflect pass` 或 `fastun-reflect split`，运行 `fastun-load serve 10.80.0.1`，再向 `10.80.0.2` 发起 `up`、`down`、`udp` 或 `echo` 测试。记录内核版本、CPU、MTU、队列数、报文大小及协商后的卸载能力，便于复测。
 
+## 发布
+
+`cargo package --locked -p fastun-wire -p fastun` 会构建并验证两个发布包。标签必须与工作区版本一致，例如 `v0.1.0`。发布作业确认对应提交在 `main` 上通过 CI 后，依次上传 `fastun-wire` 和 `fastun`。
+
+每个 crate 首次上传时，从 GitHub 的 `crates-io` 环境读取 `CRATES_IO_BOOTSTRAP_TOKEN`。该令牌需要新建 crate 的发布权限。后续发布使用 Trusted Publishing，在 crates.io 为两个 crate 配置 `publish.yml` 工作流和 `crates-io` 环境。两个 crate 首发完成后，可删除 GitHub secret 并撤销令牌。 [发布工作流](.github/workflows/publish.yml) · [Trusted Publishing 文档](https://crates.io/docs/trusted-publishing/)
+
 ## 许可证
 
-Fastun 采用 [Apache License 2.0](LICENSE)。
+Fastun 采用 Apache License 2.0。`fastun-wire` 发布包包含原始源码声明。 [许可证](LICENSE) · [原始声明](wire/THIRD-PARTY-NOTICES)
