@@ -8,7 +8,7 @@ use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use fastun_wire::{Framing, Prefix, Takes};
+use crate::wire::{Framing, Prefix, Takes};
 
 use super::sys::*;
 use super::{Interface, io, one_queue};

@@ -1,7 +1,7 @@
 //! The planner reserves a complete write before mutating its buffers. Fixed buffers
 //! implement the same reservation contract without a fallback to the allocator.
 
-#[cfg(feature = "alloc")]
+#[cfg(feature = "wire-alloc")]
 use alloc::vec::Vec;
 use core::ops::{Deref, DerefMut};
 
@@ -17,7 +17,7 @@ use super::{
 /// The arrays are inline. Use static storage or a suitably sized stack for large batches.
 ///
 /// ```
-/// use fastun_wire::{BatchLimits, Framing, Packet, PlanStorage, Prefix, Takes, Writes};
+/// use fastun::wire::{BatchLimits, Framing, Packet, PlanStorage, Prefix, Takes, Writes};
 ///
 /// let mut storage = PlanStorage::<4, 8, 512>::new();
 /// let mut planner = storage.planner(BatchLimits::default());
@@ -30,7 +30,7 @@ use super::{
 /// let batch = planner.prepare(&device, &packets)?;
 /// assert_eq!(batch.wire_bytes(), data.len());
 /// batch.pieces(0, |part| assert!(core::ptr::eq(part, &data[..])));
-/// # Ok::<(), fastun_wire::WireError>(())
+/// # Ok::<(), fastun::wire::WireError>(())
 /// ```
 pub struct PlanStorage<const P: usize, const W: usize, const S: usize> {
     slots: [[Slot; 2]; P],
@@ -77,6 +77,7 @@ impl<const P: usize, const W: usize, const S: usize> PlanStorage<P, W, S> {
         Planner {
             limits,
             wire_bytes: 0,
+            plain_count: 0,
             table: FlowTable {
                 slots: Buffer::Fixed(&mut slots[..size], size),
                 generation: 0,
@@ -96,11 +97,11 @@ impl<const P: usize, const W: usize, const S: usize> Default for PlanStorage<P, 
 
 pub(super) enum Buffer<'a, T> {
     Fixed(&'a mut [T], usize),
-    #[cfg(feature = "alloc")]
+    #[cfg(feature = "wire-alloc")]
     Heap(Vec<T>),
 }
 
-#[cfg(feature = "alloc")]
+#[cfg(feature = "wire-alloc")]
 impl<T> Default for Buffer<'_, T> {
     fn default() -> Self {
         Self::Heap(Vec::new())
@@ -113,7 +114,7 @@ impl<T> Deref for Buffer<'_, T> {
     fn deref(&self) -> &[T] {
         match self {
             Self::Fixed(data, used) => &data[..*used],
-            #[cfg(feature = "alloc")]
+            #[cfg(feature = "wire-alloc")]
             Self::Heap(data) => data,
         }
     }
@@ -123,7 +124,7 @@ impl<T> DerefMut for Buffer<'_, T> {
     fn deref_mut(&mut self) -> &mut [T] {
         match self {
             Self::Fixed(data, used) => &mut data[..*used],
-            #[cfg(feature = "alloc")]
+            #[cfg(feature = "wire-alloc")]
             Self::Heap(data) => data,
         }
     }
@@ -133,7 +134,7 @@ impl<T: Copy> Buffer<'_, T> {
     pub(super) fn clear(&mut self) {
         match self {
             Self::Fixed(_, used) => *used = 0,
-            #[cfg(feature = "alloc")]
+            #[cfg(feature = "wire-alloc")]
             Self::Heap(data) => data.clear(),
         }
     }
@@ -142,7 +143,7 @@ impl<T: Copy> Buffer<'_, T> {
         match self {
             Self::Fixed(data, used) if additional > data.len() - *used => Err(batch_too_large()),
             Self::Fixed(..) => Ok(()),
-            #[cfg(feature = "alloc")]
+            #[cfg(feature = "wire-alloc")]
             Self::Heap(data) => data.try_reserve(additional).map_err(|_| batch_too_large()),
         }
     }
@@ -155,7 +156,7 @@ impl<T: Copy> Buffer<'_, T> {
                 *used += count;
                 data[start..*used].fill(value);
             }
-            #[cfg(feature = "alloc")]
+            #[cfg(feature = "wire-alloc")]
             Self::Heap(data) => data.resize(start + count, value),
         }
         Ok(&mut self[start..])
@@ -168,7 +169,7 @@ impl<T: Copy> Buffer<'_, T> {
                 data[*used] = value;
                 *used += 1;
             }
-            #[cfg(feature = "alloc")]
+            #[cfg(feature = "wire-alloc")]
             Self::Heap(data) => data.push(value),
         }
     }
@@ -177,9 +178,9 @@ impl<T: Copy> Buffer<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cut::tests::segment;
-    use crate::packet::build::{Flow, payload};
-    use crate::{
+    use crate::wire::cut::tests::segment;
+    use crate::wire::packet::build::{Flow, payload};
+    use crate::wire::{
         Checksum, Framing, Packet, Pieces, Prefix, Takes, VIRTIO_HEADER, Writes, gather_into,
     };
     use alloc::vec::Vec;
@@ -210,6 +211,42 @@ mod tests {
         assert_eq!((single.count(), single.wire_bytes()), (1, 1));
         assert!(planner.prepare(&BARE, &[Packet::new(&[])]).is_err());
         assert_eq!(planner.writes(&packets).count(), 0);
+    }
+
+    #[test]
+    fn unframed_writes_borrow_every_piece_and_still_enforce_batch_limits() {
+        let body: [&[u8]; 3] = [b"ab", b"", b"c"];
+        let packets = [Pieces::new(b"", &body), Pieces::new(b"de", &[])];
+        let mut storage = PlanStorage::<2, 2, 0>::new();
+        let mut planner = storage.planner(BatchLimits {
+            max_wire_bytes: 5,
+            ..BatchLimits::default()
+        });
+        let batch = planner.prepare(&BARE, &packets).unwrap();
+        assert_eq!((batch.count(), batch.wire_bytes()), (2, 5));
+        let mut expected = [body[0], body[2]].into_iter();
+        batch.pieces(0, |part| {
+            assert!(core::ptr::eq(part, expected.next().unwrap()));
+        });
+        assert!(expected.next().is_none());
+        let too_long = [packets[0], Pieces::new(b"def", &[])];
+        assert!(planner.prepare(&BARE, &too_long).is_err());
+        assert_eq!(
+            (planner.writes(&packets).count(), planner.wire_bytes()),
+            (0, 0)
+        );
+        let partial = [Packet::new(b"ab").with_checksum(Checksum::Partial {
+            start: 0,
+            offset: 0,
+        })];
+        assert!(
+            planner.prepare(&BARE, &partial).is_err(),
+            "a software checksum needs scratch"
+        );
+        assert_eq!(
+            (planner.writes(&packets).count(), planner.wire_bytes()),
+            (0, 0)
+        );
     }
 
     #[test]

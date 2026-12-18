@@ -6,7 +6,7 @@
 
 mod common;
 
-use fastun_wire::{Framing, Prefix};
+use fastun::wire::{Framing, Prefix};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|bytes: &[u8]| {

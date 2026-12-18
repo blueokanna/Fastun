@@ -8,7 +8,7 @@ use std::ops::Range;
 use std::os::fd::RawFd;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use fastun_wire::Writes as List;
+use crate::wire::Writes as List;
 
 use super::sys::{msghdr_x, recvmsg_x, sendmsg_x};
 #[cfg(target_os = "macos")]
@@ -213,7 +213,7 @@ impl Write for MessageWrites {
             // Up to the first empty write: the system says of a call with an empty message that
             // it took the messages before it, and sends none of them.
             for index in next..total.min(next + SEND_BATCH) {
-                let (pieces, _) = iov.gather(list, index);
+                let pieces = iov.gather(list, index)?;
                 if pieces == 0 {
                     break;
                 }

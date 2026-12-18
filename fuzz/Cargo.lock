@@ -41,17 +41,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fastun"
+version = "0.1.0"
+
+[[package]]
 name = "fastun-fuzz"
 version = "0.1.0"
 dependencies = [
  "arbitrary",
- "fastun-wire",
+ "fastun",
  "libfuzzer-sys",
 ]
-
-[[package]]
-name = "fastun-wire"
-version = "0.1.0"
 
 [[package]]
 name = "find-msvc-tools"

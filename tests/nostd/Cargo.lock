@@ -6,7 +6,6 @@ version = 4
 name = "fastun"
 version = "0.1.0"
 dependencies = [
- "fastun-wire",
  "ipnet",
  "libc",
 ]
@@ -18,10 +17,6 @@ dependencies = [
  "fastun",
  "libc",
 ]
-
-[[package]]
-name = "fastun-wire"
-version = "0.1.0"
 
 [[package]]
 name = "ipnet"

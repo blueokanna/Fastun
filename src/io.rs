@@ -11,7 +11,7 @@ use core::ptr::NonNull;
 use core::task::{Context, Poll, ready};
 use core::time::Duration;
 
-use fastun_wire::{
+use crate::wire::{
     BatchLimits, Checksum, Decoded, Frame, Gso, Packet, Parts, Pieces, Plan, Segments, Takes,
     Writes,
 };
@@ -65,7 +65,7 @@ unsafe impl Send for Loan {}
 unsafe impl Sync for Loan {}
 
 impl Loan {
-    /// The frame that [`fastun_wire::Framing::decode`] found in `raw`. `block` is the block that
+    /// The frame that [`crate::wire::Framing::decode`] found in `raw`. `block` is the block that
     /// `raw` lies in, if it is the only frame there and the source holds the block until it
     /// fills again; without one the frame lies in memory that holds other frames too, or that
     /// the source cannot part with.
@@ -1156,13 +1156,13 @@ impl fmt::Debug for OwnedFrame {
 
 #[cfg(test)]
 mod tests {
-    use fastun_wire::gather;
+    use crate::wire::gather;
 
     use super::*;
 
     const BARE: Takes = Takes {
-        framing: fastun_wire::Framing {
-            prefix: fastun_wire::Prefix::None,
+        framing: crate::wire::Framing {
+            prefix: crate::wire::Prefix::None,
             ethernet: false,
         },
         tcp: false,

@@ -4,20 +4,21 @@
 
 `fastun` 通过 TUN 队列收发 IP 报文，通过 TAP 队列收发以太网帧。应用可以批量借用接收帧，保留卸载元数据直接转发，也可以逐包读取，由库完成分段和校验和计算。
 
-Linux 和 Android 支持在 `no_std + alloc` 下使用同步设备 I/O。报文层 `fastun-wire` 还可在没有堆分配器的环境中运行，与设备层共用帧编解码、校验和及发送规划逻辑。
+Linux 和 Android 支持在 `no_std + alloc` 下使用同步设备 I/O。`fastun::wire` 提供设备层共用的帧编解码、校验和及发送规划，可在无堆分配器的环境中运行。
 
 ## 选择构建配置
 
 | `fastun` 的 Cargo 配置 | 可用功能 |
 | --- | --- |
 | `default-features = false` | 通过 `fastun::wire` 使用帧编解码、校验和、原地分段、报文合并和固定容量发送规划 |
-| `default-features = false, features = ["alloc"]` | 增加 `wire::Plan` 和 `wire::gather`。在 Linux 和 Android 上还可配置接口、管理队列并调用 `blocking_*` 和 `try_*` 方法。 |
+| `default-features = false, features = ["wire-alloc"]` | 增加动态规划器 `wire::Plan` 和 `wire::gather` |
+| `default-features = false, features = ["alloc"]` | 包含 `wire-alloc`。在 Linux 和 Android 上还可配置接口、管理队列并调用 `blocking_*` 和 `try_*` 方法。 |
 | 默认 `std` | 启用各受支持平台的设备后端、标准 I/O 类型以及 `async` 和 `poll_*` 接口 |
 | `tokio` 或 `async-io` | 在 Unix 上接收 I/O 就绪通知。Tokio 运行时需启用 I/O 驱动。Windows 使用系统事件。 |
 | `uring` | 在 64 位 Linux 6.4 及以上版本使用注册缓冲区，取决于内核能力和进程资源限额 |
 | `bytes` 或 `futures` | `bytes` 支持将 `OwnedFrame` 转为 `Bytes`。`futures` 同时启用 `bytes`，并提供 `PacketStream` 和 `PacketSink`。 |
 
-直接依赖 `fastun-wire` 时，默认启用 `alloc`。仅需固定存储时可关闭默认特性。`fastun-wire` 的两种配置均无第三方运行时依赖。设备层使用 `ipnet` 表示网络前缀，以 `libc` 或 `windows-sys` 调用系统接口。
+关闭默认特性后，报文处理无第三方运行时依赖，`wire-alloc` 配置同样如此。Linux 和 Android 上的同步设备使用 `ipnet` 表示网络前缀，通过 `libc` 调用系统接口。
 
 ![报文处理、存储方式与设备 I/O 的关系](assets/architecture.svg)
 
@@ -44,7 +45,7 @@ cargo +nightly-2026-11-08 build --locked --manifest-path tests/nostd/Cargo.toml 
 
 `Planner::prepare` 根据目标设备的 `Takes` 校验整个批次，返回借用原始输入的 `Planned`。按 `Writes::count()` 遍历写入项，每次 `Writes::pieces(index, …)` 返回的所有切片须**作为同一帧提交**。若设备要求一帧占用连续内存，可用 `wire::gather_into` 将其复制到调用方提供的缓冲区。提交完成前，输入内容和切片布局必须保持稳定。校验和已完整的单个报文也可用 `Takes::vectored` 提交。
 
-负载保留在原始切片中。暂存区用于设备前缀和改写后的报文头。软件分段时，每段都需要独立的报文头。软件补全校验和时，需要复制从帧起始处到校验和字段末尾的字节。超出限额或存储容量时，规划器返回 `WireError`，清空本批次的写入项，随后即可复用。 [`PlanStorage` 文档测试](https://github.com/blueokanna/fastun/blob/main/wire/src/plan/storage.rs)
+负载保留在原始切片中。暂存区用于设备前缀和改写后的报文头。软件分段时，每段都需要独立的报文头。软件补全校验和时，需要复制从帧起始处到校验和字段末尾的字节。超出限额或存储容量时，规划器返回 `WireError`，清空本批次的写入项，随后即可复用。 [`PlanStorage` 文档测试](src/wire/plan/storage.rs)
 
 ## 设备队列
 
@@ -98,7 +99,7 @@ Linux 下，若固定缓冲区 I/O 不可用，`Uring::Auto` 可回退到直接�
 
 ```sh
 cargo test --locked --workspace --all-features
-cargo test --locked -p fastun-wire --no-default-features
+cargo test --locked -p fastun --no-default-features
 cargo check --locked -p fastun --no-default-features --features alloc
 cargo check --locked -p fastun --no-default-features --target thumbv6m-none-eabi
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
@@ -120,10 +121,10 @@ Android 测试应用通过系统对话框获取 VPN 授权，再将 `VpnService`
 
 ## 发布
 
-`cargo package --locked -p fastun-wire -p fastun` 会构建并验证两个发布包。标签必须与工作区版本一致，例如 `v0.1.0`。发布作业确认对应提交在 `main` 上通过 CI 后，依次上传 `fastun-wire` 和 `fastun`。
+`cargo package --locked -p fastun` 会构建并验证发布包。标签必须与工作区版本一致，例如 `v0.1.0`。发布作业确认对应提交在 `main` 上通过 CI 后上传 `fastun`。
 
-每个 crate 首次上传时，从 GitHub 的 `crates-io` 环境读取 `CRATES_IO_BOOTSTRAP_TOKEN`。该令牌需要新建 crate 的发布权限。后续发布使用 Trusted Publishing，在 crates.io 为两个 crate 配置 `publish.yml` 工作流和 `crates-io` 环境。两个 crate 首发完成后，可删除 GitHub secret 并撤销令牌。 [发布工作流](https://github.com/blueokanna/fastun/blob/main/.github/workflows/publish.yml) · [Trusted Publishing 文档](https://crates.io/docs/trusted-publishing/)
+首次上传时，从 GitHub 的 `crates-io` 环境读取 `CRATES_IO_BOOTSTRAP_TOKEN`。该令牌需要新建 crate 的发布权限。后续发布使用 Trusted Publishing，在 crates.io 为 `fastun` 配置 `publish.yml` 工作流和 `crates-io` 环境。首发完成后，可删除 GitHub secret 并撤销令牌。 [发布工作流](https://github.com/blueokanna/fastun/blob/main/.github/workflows/publish.yml) · [Trusted Publishing 文档](https://crates.io/docs/trusted-publishing/)
 
 ## 许可证
 
-Fastun 采用 Apache License 2.0。`fastun-wire` 发布包包含原始源码声明。 [许可证](LICENSE) · [原始声明](https://github.com/blueokanna/fastun/blob/main/wire/THIRD-PARTY-NOTICES)
+Fastun 采用 Apache License 2.0。发布包包含报文处理模块的原始源码声明。 [许可证](LICENSE) · [原始声明](THIRD-PARTY-NOTICES)

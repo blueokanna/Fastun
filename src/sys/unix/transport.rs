@@ -7,7 +7,7 @@ use alloc::{sync::Arc, vec::Vec};
 #[cfg(feature = "std")]
 use core::task::{Context, Poll};
 
-use fastun_wire::{Takes, Writes};
+use crate::wire::{Takes, Writes};
 
 use super::{Port, Queue, Signal};
 use crate::block::{Block, Pool};
@@ -321,18 +321,29 @@ impl IoVecs {
         self.0.clear();
     }
 
-    /// Appends one frame and returns the number of slices and their total byte length.
-    pub(crate) fn gather(&mut self, list: &impl Writes, index: usize) -> (usize, usize) {
+    /// Appends one frame and returns the number of slices.
+    #[cfg(target_vendor = "apple")]
+    pub(crate) fn gather(&mut self, list: &impl Writes, index: usize) -> io::Result<usize> {
         let before = self.0.len();
-        let mut size = 0usize;
+        let mut result = Ok(());
         list.pieces(index, |piece| {
-            size = size.saturating_add(piece.len());
-            self.0.push(libc::iovec {
-                iov_base: piece.as_ptr().cast_mut().cast(),
-                iov_len: piece.len(),
-            })
+            if result.is_ok() {
+                result = if self.0.len() - before == crate::wire::MAX_PIECES {
+                    Err(ErrorKind::InvalidInput.into())
+                } else {
+                    self.push(piece)
+                };
+            }
         });
-        (self.0.len() - before, size)
+        result.map(|()| self.0.len() - before)
+    }
+
+    fn push(&mut self, piece: &[u8]) -> io::Result<()> {
+        if self.0.len() == self.0.capacity() {
+            self.0.try_reserve(1).map_err(io::reserve_error)?;
+        }
+        self.0.push(vector(piece));
+        Ok(())
     }
 
     /// A short write cannot be resumed. The next write would start a new frame.
@@ -344,14 +355,56 @@ impl IoVecs {
         index: usize,
         stats: &mut WriterStats,
     ) -> io::Result<()> {
-        self.clear();
-        let (count, size) = self.gather(list, index);
-        if size == 0 || count > fastun_wire::MAX_PIECES || size > isize::MAX as usize {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        stats.calls += 1;
-        // SAFETY: list lends each slice through the system call. The count is bounded above.
-        let result = retry(|| unsafe { libc::writev(fd, self.as_ptr(), count as libc::c_int) });
+        // Most frames have one piece or a prefix followed by a few payload slices.
+        const INLINE: usize = 8;
+        let mut inline = [const { core::mem::MaybeUninit::<libc::iovec>::uninit() }; INLINE];
+        let (mut count, mut size) = (0, 0usize);
+        let mut status = Ok(());
+        list.pieces(index, |piece| {
+            if status.is_err() {
+                return;
+            }
+            if count == crate::wire::MAX_PIECES {
+                status = Err(ErrorKind::InvalidInput.into());
+                return;
+            }
+            size = size.saturating_add(piece.len());
+            if count < INLINE {
+                inline[count].write(vector(piece));
+            } else {
+                status = (|| {
+                    if count == INLINE {
+                        // SAFETY: every inline entry was initialized by a preceding visit.
+                        let head =
+                            unsafe { core::slice::from_raw_parts(inline.as_ptr().cast(), INLINE) };
+                        self.0.try_reserve(INLINE + 1).map_err(io::reserve_error)?;
+                        self.0.extend_from_slice(head);
+                    }
+                    self.push(piece)
+                })();
+            }
+            count += 1;
+        });
+        let result = status.and_then(|()| {
+            if size == 0 || size > isize::MAX as usize {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            stats.calls += 1;
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if count == 1 {
+                // SAFETY: the first entry was initialized and the list keeps its slice alive.
+                let entry = unsafe { inline[0].assume_init_ref() };
+                // SAFETY: the entry describes one readable frame for the duration of the call.
+                return retry(|| unsafe { libc::write(fd, entry.iov_base, entry.iov_len) });
+            }
+            let iov = if count <= INLINE {
+                inline.as_ptr().cast()
+            } else {
+                self.0.as_ptr()
+            };
+            // SAFETY: iov points to count initialized entries borrowed until writev returns.
+            retry(|| unsafe { libc::writev(fd, iov, count as libc::c_int) })
+        });
         self.clear();
         if result? != size {
             return Err(io::Error::new(ErrorKind::WriteZero, "short device write"));
@@ -364,8 +417,16 @@ impl IoVecs {
         self.0.len()
     }
 
+    #[cfg(target_vendor = "apple")]
     pub(crate) fn as_ptr(&self) -> *const libc::iovec {
         self.0.as_ptr()
+    }
+}
+
+fn vector(piece: &[u8]) -> libc::iovec {
+    libc::iovec {
+        iov_base: piece.as_ptr().cast_mut().cast(),
+        iov_len: piece.len(),
     }
 }
 
@@ -501,7 +562,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_short_write_is_never_counted_or_retried_as_a_frame() {
-        use fastun_wire::{BatchLimits, Framing, Prefix};
+        use crate::wire::{BatchLimits, Framing, Prefix};
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
         let mut fds = [-1; 2];

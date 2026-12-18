@@ -2,9 +2,9 @@
 //! with `IFF_VNET_HDR`. Its fields are in the machine's byte order. On OpenBSD it only says what
 //! a write leaves to the system, for the `tun_hdr` that carries it.
 
-use crate::WireError;
-use crate::cut::segment_header_len;
-use crate::packet::{Checksum, Gso, GsoKind, Transport, invalid};
+use crate::wire::WireError;
+use crate::wire::cut::segment_header_len;
+use crate::wire::packet::{Checksum, Gso, GsoKind, Transport, invalid};
 
 pub(crate) const NEEDS_CSUM: u8 = 1;
 pub(crate) const DATA_VALID: u8 = 2;
@@ -141,7 +141,7 @@ pub(crate) fn for_joined(info: &Transport, count: usize, segment_size: usize) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::packet::build::{Flow, payload};
+    use crate::wire::packet::build::{Flow, payload};
     use alloc::vec;
 
     #[test]

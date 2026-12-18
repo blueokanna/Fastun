@@ -162,13 +162,13 @@ version = "0.1.0"
 dependencies = [
  "async-io",
  "bytes",
- "fastun-wire",
  "futures-core",
  "futures-sink",
  "futures-util",
  "io-uring",
  "ipnet",
  "libc",
+ "proptest",
  "tokio",
  "windows-sys 0.101.0",
 ]
@@ -179,13 +179,6 @@ version = "0.1.0"
 dependencies = [
  "fastun",
  "tokio",
-]
-
-[[package]]
-name = "fastun-wire"
-version = "0.1.0"
-dependencies = [
- "proptest",
 ]
 
 [[package]]

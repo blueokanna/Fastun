@@ -4,20 +4,21 @@
 
 `fastun` provides TUN queues for IP packets and TAP queues for Ethernet frames. Applications can read a batch of borrowed frames, forward packets with their offload metadata, or receive individual packets with checksums completed in software.
 
-Linux and Android support synchronous device I/O with `no_std` and `alloc`. The packet engine, `fastun-wire`, also runs without a heap. Both crates use the same framing, checksum and transmit code.
+Linux and Android support synchronous device I/O with `no_std` and `alloc`. The `fastun::wire` module provides the framing, checksum and transmit planning used by the device layer. It also runs without a heap.
 
 ## Choosing a build
 
 | Configuration for `fastun` | Available APIs |
 | --- | --- |
 | `default-features = false` | `fastun::wire` with framing, checksums, in-place segmentation, coalescing and fixed-capacity transmit planning |
-| `default-features = false, features = ["alloc"]` | Adds `wire::Plan` and `wire::gather`. On Linux and Android it also enables interface configuration, queues, `blocking_*` and `try_*` calls. |
+| `default-features = false, features = ["wire-alloc"]` | Adds the growable `wire::Plan` and `wire::gather` |
+| `default-features = false, features = ["alloc"]` | Includes `wire-alloc`. On Linux and Android it also enables interface configuration, queues, `blocking_*` and `try_*` calls. |
 | Default `std` | Enables all supported host backends, standard I/O types and the `async` and `poll_*` APIs |
 | `tokio` or `async-io` | Unix readiness notifications. Tokio requires a runtime with I/O enabled. Windows uses native events. |
 | `uring` | Registered-buffer I/O on 64-bit Linux 6.4 or later, subject to kernel support and process limits |
 | `bytes` or `futures` | `OwnedFrame` conversion to `Bytes`. `futures` also enables `bytes` and adds `PacketStream` and `PacketSink`. |
 
-`fastun-wire` defaults to `alloc`. Disable its default features for fixed storage only. Both configurations of `fastun-wire` have no third-party runtime dependencies. The device layer uses `ipnet` for network prefixes and `libc` or `windows-sys` for system calls.
+Packet processing has zero third-party runtime dependencies with default features disabled, including when `wire-alloc` is enabled. On Linux and Android, synchronous devices use `ipnet` for network prefixes and `libc` for system calls.
 
 ![Packet processing, storage options and host device I/O](assets/architecture.svg)
 
@@ -44,7 +45,7 @@ cargo +nightly-2026-11-08 build --locked --manifest-path tests/nostd/Cargo.toml 
 
 `Planner::prepare` validates a batch against the destination's `Takes` and returns a `Planned` value that borrows the input. Iterate over `Writes::count()` and submit all slices from each `Writes::pieces(index, …)` call as **one frame**. For devices that require a contiguous frame, `wire::gather_into` copies it into a caller-provided buffer. Keep the input stable until submission finishes. `Takes::vectored` handles a single packet with complete checksums.
 
-Payloads stay in their original slices. Scratch space holds device prefixes and rewritten headers. Software segmentation needs a header for every output segment. Checksum completion needs a copy through the end of the checksum field. If a limit or capacity is exceeded, the planner returns `WireError`, clears all writes and can be reused immediately. [Tested `PlanStorage` example](https://github.com/blueokanna/fastun/blob/main/wire/src/plan/storage.rs)
+Payloads stay in their original slices. Scratch space holds device prefixes and rewritten headers. Software segmentation needs a header for every output segment. Checksum completion needs a copy through the end of the checksum field. If a limit or capacity is exceeded, the planner returns `WireError`, clears all writes and can be reused immediately. [Tested `PlanStorage` example](src/wire/plan/storage.rs)
 
 ## Device queues
 
@@ -98,7 +99,7 @@ Run these checks from the workspace root with the `thumbv6m-none-eabi` target in
 
 ```sh
 cargo test --locked --workspace --all-features
-cargo test --locked -p fastun-wire --no-default-features
+cargo test --locked -p fastun --no-default-features
 cargo check --locked -p fastun --no-default-features --features alloc
 cargo check --locked -p fastun --no-default-features --target thumbv6m-none-eabi
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
@@ -120,10 +121,10 @@ For throughput and latency measurements, build `cargo build --release -p fastun-
 
 ## Publishing
 
-`cargo package --locked -p fastun-wire -p fastun` builds and verifies both archives. A tag matching the workspace version, such as `v0.1.0`, publishes `fastun-wire` before `fastun` after CI passes on that commit on `main`.
+`cargo package --locked -p fastun` builds and verifies the archive. A tag matching the workspace version, such as `v0.1.0`, publishes `fastun` after CI passes on that commit on `main`.
 
-The first upload of each crate uses the `CRATES_IO_BOOTSTRAP_TOKEN` secret in the `crates-io` GitHub environment. Give the token permission to publish new crates. For later versions, configure Trusted Publishing on both crates with the workflow `publish.yml` and the environment `crates-io`. Remove the bootstrap secret and revoke the token after both initial uploads. [Release workflow](https://github.com/blueokanna/fastun/blob/main/.github/workflows/publish.yml) · [Trusted Publishing documentation](https://crates.io/docs/trusted-publishing/)
+The first upload uses the `CRATES_IO_BOOTSTRAP_TOKEN` secret in the `crates-io` GitHub environment. Give the token permission to publish new crates. For later versions, configure Trusted Publishing for `fastun` with the workflow `publish.yml` and the environment `crates-io`. Remove the bootstrap secret and revoke the token after the first upload. [Release workflow](https://github.com/blueokanna/fastun/blob/main/.github/workflows/publish.yml) · [Trusted Publishing documentation](https://crates.io/docs/trusted-publishing/)
 
 ## License
 
-Fastun is licensed under the Apache License 2.0. The `fastun-wire` package includes the original source notice. [License](LICENSE) · [Original notice](https://github.com/blueokanna/fastun/blob/main/wire/THIRD-PARTY-NOTICES)
+Fastun is licensed under the Apache License 2.0. The package includes the original source notice for the packet engine. [License](LICENSE) · [Original notice](THIRD-PARTY-NOTICES)

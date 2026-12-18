@@ -1,7 +1,7 @@
 use core::ops::Range;
 
-use crate::WireError;
-use crate::checksum::Sum;
+use crate::wire::WireError;
+use crate::wire::checksum::Sum;
 
 /// How far the transport checksum of a packet is done.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -476,9 +476,9 @@ pub(crate) fn transport_of(data: &[u8], link: usize) -> Result<(bool, usize, u8)
 /// The pseudo header of the IP header that starts `ip`.
 pub(crate) fn pseudo(ip: &[u8], v6: bool, protocol: u8, length: usize) -> Sum {
     if v6 {
-        crate::checksum::pseudo_v6(&ip[8..24], &ip[24..40], protocol, length as u32)
+        crate::wire::checksum::pseudo_v6(&ip[8..24], &ip[24..40], protocol, length as u32)
     } else {
-        crate::checksum::pseudo_v4(&ip[12..16], &ip[16..20], protocol, length as u16)
+        crate::wire::checksum::pseudo_v4(&ip[12..16], &ip[16..20], protocol, length as u16)
     }
 }
 

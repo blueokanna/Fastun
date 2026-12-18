@@ -1,8 +1,8 @@
 //! What a device puts in front of every frame, and what that says about the frame: read off a
 //! frame that came from the device, and written in front of a frame that goes to it.
 
-use crate::packet::{Checksum, Gso, invalid, link_len};
-use crate::{WireError, tunhdr, vnet};
+use crate::wire::packet::{Checksum, Gso, invalid, link_len};
+use crate::wire::{WireError, tunhdr, vnet};
 
 /// The longest prefix a device may use: a virtio header of 64 bytes.
 pub const MAX_PREFIX: usize = 64;
@@ -219,9 +219,9 @@ impl Framing {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::GsoKind;
-    use crate::packet::build::{Flow, payload};
-    use crate::packet::{Transport, adjust_partial, pseudo, read_u16, write_u16};
+    use crate::wire::GsoKind;
+    use crate::wire::packet::build::{Flow, payload};
+    use crate::wire::packet::{Transport, adjust_partial, pseudo, read_u16, write_u16};
     use alloc::vec;
 
     const BSD: Family = Family { inet: 2, inet6: 24 };

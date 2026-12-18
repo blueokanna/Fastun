@@ -16,7 +16,7 @@ use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
 #[cfg(feature = "std")]
 use std::os::fd::{AsFd, AsRawFd, FromRawFd};
 
-use fastun_wire::{Framing, MAX_PREFIX, Prefix, Takes, VIRTIO_HEADER};
+use crate::wire::{Framing, MAX_PREFIX, Prefix, Takes, VIRTIO_HEADER};
 
 pub use interface::Interface;
 use interface::NetworkNamespace;

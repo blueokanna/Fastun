@@ -3,8 +3,8 @@
 
 #![allow(dead_code)]
 
-use fastun_wire::checksum::Sum;
-use fastun_wire::{
+use fastun::wire::checksum::Sum;
+use fastun::wire::{
     Checksum, Frame, Framing, Gso, GsoKind, Parts, Plan, Prefix, Takes, VIRTIO_HEADER, Writes,
     gather,
 };

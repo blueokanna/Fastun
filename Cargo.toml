@@ -1,7 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["wire", "bench"]
-default-members = [".", "wire"]
+members = ["bench"]
 
 [workspace.package]
 version = "0.1.0"
@@ -27,8 +26,9 @@ categories = ["network-programming", "asynchronous", "os"]
 
 [features]
 default = ["std"]
-alloc = ["fastun-wire/alloc", "dep:ipnet", "dep:libc"]
-std = ["alloc", "fastun-wire/std", "ipnet/std", "libc/std", "dep:windows-sys"]
+wire-alloc = []
+alloc = ["wire-alloc", "dep:ipnet", "dep:libc"]
+std = ["alloc", "ipnet/std", "libc/std", "dep:windows-sys"]
 uring = ["std", "dep:io-uring"]
 tokio = ["std", "dep:tokio"]
 async-io = ["std", "dep:async-io"]
@@ -36,7 +36,6 @@ bytes = ["std", "dep:bytes"]
 futures = ["bytes", "dep:futures-core", "dep:futures-sink"]
 
 [dependencies]
-fastun-wire = { path = "wire", version = "0.1.0", default-features = false }
 bytes = { version = "1.12", optional = true }
 futures-core = { version = "0.3.34", optional = true }
 futures-sink = { version = "0.3.34", optional = true }
@@ -70,6 +69,7 @@ windows-sys = { version = "0.101", optional = true, features = [
 
 [dev-dependencies]
 futures-util = { version = "0.3.34", features = ["sink"] }
+proptest = "1.12"
 tokio = { version = "1.54", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 
 [target.'cfg(windows)'.dev-dependencies]

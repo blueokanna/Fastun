@@ -14,7 +14,7 @@ use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use fastun_wire::{Framing, Prefix, Takes};
+use crate::wire::{Framing, Prefix, Takes};
 use ipnet::IpNet;
 
 use super::unix::transport::{Each, Facts, Gathered, Sink, Source};

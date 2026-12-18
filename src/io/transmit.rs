@@ -3,7 +3,7 @@
 use crate::os as io;
 use alloc::vec::Vec;
 
-use fastun_wire::Writes;
+use crate::wire::Writes;
 
 use super::{Sink, WriterStats};
 

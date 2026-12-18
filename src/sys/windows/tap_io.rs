@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Instant;
 
-use fastun_wire::{Framing, Prefix, Takes, Writes, gather_into};
+use crate::wire::{Framing, Prefix, Takes, Writes, gather_into};
 use windows_sys::Win32::Foundation::{
     ERROR_DEVICE_NOT_CONNECTED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE, ERROR_IO_PENDING,
     ERROR_OPERATION_ABORTED, HANDLE,

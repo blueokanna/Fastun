@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::os::fd::RawFd;
 use std::ptr::{self, NonNull};
 
-use fastun_wire::Writes as List;
+use crate::wire::Writes as List;
 use io_uring::{IoUring, Probe, opcode, squeue, types};
 
 use super::kernel_version;
@@ -436,7 +436,7 @@ fn stage(area: &mut [u8], spans: &mut [Range<usize>], list: &impl List, first: u
     let mut end = 0;
     let mut count = 0;
     for (span, index) in spans.iter_mut().zip(first..list.count()) {
-        let Ok(size) = fastun_wire::gather_into(list, index, &mut area[end..]) else {
+        let Ok(size) = crate::wire::gather_into(list, index, &mut area[end..]) else {
             break;
         };
         *span = end..end + size;

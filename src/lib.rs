@@ -2,13 +2,13 @@
 //!
 //! The default `std` feature enables the host backends. With default features disabled,
 //! [`wire`] provides framing, checksums and in-place segmentation without an allocator.
-//! Use [`PlanStorage`] for bounded transmit planning or enable `alloc` for growable storage.
+//! Use [`PlanStorage`] for bounded transmit planning or enable `wire-alloc` for growable storage.
 //! On Linux and Android, `alloc` also enables device configuration, blocking I/O and
 //! nonblocking attempts. The application provides an allocator and links the system C library.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
-#[cfg(feature = "alloc")]
+#[cfg(any(feature = "wire-alloc", test))]
 extern crate alloc;
 #[cfg(all(test, not(feature = "std")))]
 extern crate std;
@@ -31,9 +31,8 @@ compile_error!(
     "fastun device I/O is unavailable on this target; disable default features for packet processing"
 );
 
-/// Portable packet primitives and device framing.
-pub use fastun_wire as wire;
-pub use fastun_wire::{
+pub mod wire;
+pub use wire::{
     BatchLimits, Checksum, Frame, Gso, GsoKind, Packet, Pieces, PlanStorage, Segments, WireError,
     checksum,
 };

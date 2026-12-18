@@ -8,8 +8,8 @@ mod common;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use arbitrary::Arbitrary;
-use fastun_wire::checksum::{Sum, pseudo_v4, pseudo_v6};
-use fastun_wire::{Checksum, Packet};
+use fastun::wire::checksum::{Sum, pseudo_v4, pseudo_v6};
+use fastun::wire::{Checksum, Packet};
 use libfuzzer_sys::fuzz_target;
 
 #[derive(Arbitrary, Debug)]

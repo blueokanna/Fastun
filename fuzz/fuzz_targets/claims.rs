@@ -8,7 +8,7 @@
 mod common;
 
 use common::{VIRTIO, plan_and_read, takes};
-use fastun_wire::{Family, Framing, Packet, Pieces, Prefix};
+use fastun::wire::{Family, Framing, Packet, Pieces, Prefix};
 use libfuzzer_sys::fuzz_target;
 
 const BSD: Family = Family { inet: 2, inet6: 24 };

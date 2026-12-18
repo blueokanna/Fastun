@@ -26,7 +26,7 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - run: cargo clippy --locked -p fastun --no-default-features --features alloc --all-targets -- -D warnings
       - run: cargo clippy --locked --manifest-path tests/nostd/Cargo.toml --release -- -D warnings
-      - run: cargo clippy --locked -p fastun-wire --no-default-features -- -D warnings
+      - run: cargo clippy --locked -p fastun --no-default-features --all-targets -- -D warnings
       - run: cargo doc --locked -p fastun --no-default-features --features alloc --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
@@ -34,7 +34,7 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
       - run: cargo check --locked --manifest-path fuzz/Cargo.toml
-      - run: cargo package --locked -p fastun-wire -p fastun --target-dir "$RUNNER_TEMP/fastun-packages"
+      - run: cargo package --locked -p fastun --target-dir "$RUNNER_TEMP/fastun-packages"
       - run: rustup toolchain install 1.88.0 --profile minimal --no-self-update
       - run: cargo +1.88.0 check --locked -p fastun --all-features
       - run: cargo +1.88.0 check --locked -p fastun --no-default-features
@@ -112,7 +112,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - run: rustup target add thumbv6m-none-eabi x86_64-unknown-none aarch64-unknown-none-softfloat wasm32-unknown-unknown x86_64-unknown-freebsd x86_64-unknown-netbsd x86_64-unknown-illumos
-      - run: cargo test --locked -p fastun-wire --no-default-features
+      - run: cargo test --locked -p fastun --no-default-features
+      - run: cargo test --locked -p fastun --no-default-features --features wire-alloc
       - run: cargo check --locked -p fastun --no-default-features --target thumbv6m-none-eabi --target x86_64-unknown-none --target aarch64-unknown-none-softfloat --target wasm32-unknown-unknown
       - run: cargo check --locked -p fastun --no-default-features --features alloc --target thumbv6m-none-eabi --target x86_64-unknown-none --target aarch64-unknown-none-softfloat --target wasm32-unknown-unknown
       - run: cargo check --locked -p fastun --all-features --target x86_64-unknown-freebsd

@@ -13,7 +13,7 @@ use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use fastun_wire::{Family, Framing, Prefix, Takes};
+use crate::wire::{Family, Framing, Prefix, Takes};
 
 use sys::*;
 #[cfg(target_os = "macos")]

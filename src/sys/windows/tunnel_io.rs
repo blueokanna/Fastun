@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
-use fastun_wire::{Framing, MAX_PIECES, Prefix, Takes, Writes};
+use crate::wire::{Framing, MAX_PIECES, Prefix, Takes, Writes};
 use windows_sys::Win32::Foundation::{
     ERROR_BUFFER_OVERFLOW, ERROR_HANDLE_EOF, ERROR_NO_MORE_ITEMS, GetLastError, HANDLE,
 };

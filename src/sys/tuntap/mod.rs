@@ -15,7 +15,7 @@ use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use fastun_wire::{Family, Framing, Prefix, Takes};
+use crate::wire::{Family, Framing, Prefix, Takes};
 
 pub use super::bsdlike::Interface;
 #[cfg(target_os = "netbsd")]

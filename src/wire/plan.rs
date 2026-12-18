@@ -5,21 +5,21 @@
 mod storage;
 mod vectored;
 
-#[cfg(feature = "alloc")]
+#[cfg(feature = "wire-alloc")]
 use alloc::vec::Vec;
 use storage::Buffer;
 pub use storage::PlanStorage;
 pub use vectored::Vectored;
 
-use crate::WireError;
-use crate::cut::{Cut, MAX_HEADER, complete_into, segment_header_len_head};
-use crate::framing::{Framing, Prefix};
-use crate::packet::{
+use crate::wire::WireError;
+use crate::wire::cut::{Cut, MAX_HEADER, complete_into, segment_header_len_head};
+use crate::wire::framing::{Framing, Prefix};
+use crate::wire::packet::{
     ACK, Checksum, Gso, GsoKind, Head, PSH, Packet, Parts, TCP, Transport, UDP, each_in,
     first_byte, invalid, ipv4_header_checksum, link_len_head, pseudo, read_u16, write_u16,
 };
-use crate::tunhdr;
-use crate::vnet::{self, Header};
+use crate::wire::tunhdr;
+use crate::wire::vnet::{self, Header};
 
 /// No member after this one, and no end before the packet's own.
 const END: u32 = u32::MAX;
@@ -103,15 +103,16 @@ pub trait Writes {
 }
 
 /// A growable transmit planner. Use [`PlanStorage::planner`] for fixed storage.
-#[cfg(feature = "alloc")]
+#[cfg(feature = "wire-alloc")]
 pub type Plan = Planner<'static>;
 
 /// Reusable transmit planner backed by caller-owned memory or growable buffers.
 /// [`Planner::prepare`] validates a complete batch and borrows its input until emission ends.
-#[cfg_attr(feature = "alloc", derive(Default))]
+#[cfg_attr(feature = "wire-alloc", derive(Default))]
 pub struct Planner<'storage> {
     limits: BatchLimits,
     wire_bytes: usize,
+    plain_count: usize,
     table: FlowTable<'storage>,
     writes: Buffer<'storage, Write>,
     next: Buffer<'storage, u32>,
@@ -192,7 +193,7 @@ struct Run {
     checksum: Checksum,
 }
 
-#[cfg(feature = "alloc")]
+#[cfg(feature = "wire-alloc")]
 impl Planner<'static> {
     /// A plan without writes.
     pub fn new() -> Plan {
@@ -241,13 +242,20 @@ impl Planner<'_> {
     /// [`Planner::plan`] for packets of either kind: [`Packet`]s, or [`Pieces`] with pieces of any
     /// type.
     ///
-    /// [`Pieces`]: crate::Pieces
+    /// [`Pieces`]: crate::wire::Pieces
     pub fn plan_parts<P: Parts>(&mut self, takes: &Takes, packets: &[P]) -> Result<(), WireError> {
         self.clear();
         if packets.len() > self.limits.max_packets || packets.len() >= END as usize {
             return Err(invalid("the transmit batch exceeds the input packet limit"));
         }
         takes.framing.prefix.validate()?;
+        if takes.framing.prefix == Prefix::None
+            && let Some(bytes) = self.plain_bytes(takes, packets)?
+        {
+            self.plain_count = packets.len();
+            self.wire_bytes = bytes;
+            return Ok(());
+        }
         let takes = &Takes {
             tcp: takes.tcp
                 && matches!(
@@ -276,6 +284,31 @@ impl Planner<'_> {
         self.scratch.clear();
         self.next.clear();
         self.wire_bytes = 0;
+        self.plain_count = 0;
+    }
+
+    /// Validates a batch that needs neither encoding nor per-write metadata.
+    fn plain_bytes<P: Parts>(
+        &self,
+        takes: &Takes,
+        packets: &[P],
+    ) -> Result<Option<usize>, WireError> {
+        let mut bytes = 0;
+        for packet in packets {
+            if packet.gso().is_some() || matches!(packet.checksum(), Checksum::Partial { .. }) {
+                return Ok(None);
+            }
+            let head = packet_head(packet)?;
+            takes.check_frame(head.len, None)?;
+            if head.len > takes.max_frame {
+                return Err(too_long());
+            }
+            bytes = self.limits.encoded_size(bytes, 1, head.len, 0)?;
+        }
+        if packets.len() > self.limits.max_writes {
+            return Err(invalid("the transmit batch exceeds the device write limit"));
+        }
+        Ok(Some(bytes))
     }
 
     fn admit(
@@ -318,6 +351,7 @@ impl Planner<'_> {
             next: &self.next,
             scratch: &self.scratch,
             wire_bytes: self.wire_bytes,
+            plain_count: self.plain_count,
             packets,
         }
     }
@@ -330,10 +364,7 @@ impl Planner<'_> {
         packet: &P,
         packets: &[P],
     ) -> Result<(), WireError> {
-        if packet.pieces() > MAX_PIECES - 2 {
-            return Err(invalid("the packet has too many pieces for one write"));
-        }
-        let whole = Head::of(packet)?;
+        let whole = packet_head(packet)?;
         takes.check_frame(whole.len, first_byte(packet))?;
         // Where the head does not say everything about a packet, its headers may go on past
         // the head: they are read again from a copy of the packet's first bytes.
@@ -718,6 +749,13 @@ impl Planner<'_> {
     }
 }
 
+fn packet_head(packet: &impl Parts) -> Result<Head<'_>, WireError> {
+    if packet.pieces() > MAX_PIECES - 2 {
+        return Err(invalid("the packet has too many pieces for one write"));
+    }
+    Head::of(packet)
+}
+
 /// Whether the IP packet at `link`, whose transport header was not read, may be one of a TCP or
 /// UDP flow: a fragment, or a packet behind IPv6 extension headers.
 fn may_be_of_a_flow(data: &[u8], link: usize) -> bool {
@@ -772,6 +810,7 @@ pub struct Planned<'a, P> {
     next: &'a [u32],
     scratch: &'a [u8],
     wire_bytes: usize,
+    plain_count: usize,
     packets: &'a [P],
 }
 
@@ -792,10 +831,15 @@ impl<P> Copy for Planned<'_, P> {}
 
 impl<P: Parts> Writes for Planned<'_, P> {
     fn count(&self) -> usize {
-        self.writes.len()
+        self.writes.len() + self.plain_count
     }
 
     fn pieces<'a>(&'a self, index: usize, mut each: impl FnMut(&'a [u8])) {
+        if self.plain_count != 0 {
+            let packet = &self.packets[..self.plain_count][index];
+            each_in(packet, 0..usize::MAX, each);
+            return;
+        }
         let write = &self.writes[index];
         let scratch = &self.scratch[write.scratch.0 as usize..write.scratch.1 as usize];
         if !scratch.is_empty() {
@@ -896,7 +940,7 @@ impl Key {
 
 /// The latest write of every flow in the batch, in an open-addressing table that is emptied by
 /// moving to a new generation.
-#[cfg_attr(feature = "alloc", derive(Default))]
+#[cfg_attr(feature = "wire-alloc", derive(Default))]
 struct FlowTable<'storage> {
     slots: Buffer<'storage, Slot>,
     generation: u32,
@@ -911,7 +955,7 @@ struct Slot {
 
 impl FlowTable<'_> {
     fn reset(&mut self, packets: usize) -> Result<(), WireError> {
-        #[cfg(feature = "alloc")]
+        #[cfg(feature = "wire-alloc")]
         if let Buffer::Heap(slots) = &mut self.slots {
             let size = packets
                 .checked_mul(2)
@@ -998,22 +1042,22 @@ pub fn gather_into(writes: &impl Writes, index: usize, out: &mut [u8]) -> Result
 }
 
 /// The bytes of write `index` of `writes`, gathered the way `writev` gathers them.
-#[cfg(feature = "alloc")]
+#[cfg(feature = "wire-alloc")]
 pub fn gather(writes: &impl Writes, index: usize, out: &mut Vec<u8>) {
     out.clear();
     writes.pieces(index, |piece| out.extend_from_slice(piece));
 }
 
-#[cfg(all(test, feature = "alloc"))]
+#[cfg(all(test, feature = "wire-alloc"))]
 mod tests {
     use alloc::vec;
     use proptest::prelude::*;
 
     use super::*;
-    use crate::cut::Frame;
-    use crate::framing::Family;
-    use crate::packet::build::{Flow, payload};
-    use crate::packet::{CWR, FIN, Packet, Pieces, TCP, link_len};
+    use crate::wire::cut::Frame;
+    use crate::wire::framing::Family;
+    use crate::wire::packet::build::{Flow, payload};
+    use crate::wire::packet::{CWR, FIN, Packet, Pieces, TCP, link_len};
 
     const BSD: Family = Family { inet: 2, inet6: 24 };
 
@@ -1163,7 +1207,7 @@ mod tests {
 
     /// A segment as the kernel hands it over, its claims, and the packets it stands for.
     fn segment(flow: &Flow, size: usize, len: usize) -> (Vec<u8>, Checksum, Gso, Vec<Vec<u8>>) {
-        crate::cut::tests::segment(flow, size, &payload(5, len))
+        crate::wire::cut::tests::segment(flow, size, &payload(5, len))
     }
 
     #[test]
@@ -1705,7 +1749,9 @@ mod tests {
             (frame.len(), &frame[..65_530])
         );
         assert_eq!(
-            crate::checksum::Sum::ZERO.bytes(&data[65_530..]).fold(),
+            crate::wire::checksum::Sum::ZERO
+                .bytes(&data[65_530..])
+                .fold(),
             0xffff,
             "the checksum is complete"
         );

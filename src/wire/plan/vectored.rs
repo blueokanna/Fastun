@@ -3,7 +3,7 @@
 use core::ops::Deref;
 
 use super::{BatchLimits, MAX_PIECES, Takes, WireError, Writes, invalid, too_long};
-use crate::MAX_PREFIX;
+use crate::wire::MAX_PREFIX;
 
 /// One validated write over borrowed slices, including its device prefix.
 /// Construct it with [`Takes::vectored`]. The input must stay stable through submission.
@@ -83,7 +83,7 @@ impl<B: Deref<Target = [u8]>> Writes for Vectored<'_, B> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Family, Framing, Prefix};
+    use crate::wire::{Family, Framing, Prefix};
 
     #[test]
     fn empty_slices_do_not_consume_slots_and_prefix_counts_toward_budget() {

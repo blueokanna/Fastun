@@ -2,7 +2,7 @@
 
 #![no_main]
 
-use fastun_wire::checksum::{Sum, copy};
+use fastun::wire::checksum::{Sum, copy};
 use libfuzzer_sys::fuzz_target;
 
 fn reference(data: &[u8]) -> u16 {

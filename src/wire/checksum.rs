@@ -80,22 +80,27 @@ impl Sum {
 /// The sum of an IPv4 pseudo header.
 #[inline]
 pub fn pseudo_v4(src: &[u8], dst: &[u8], protocol: u8, length: u16) -> Sum {
-    Sum::ZERO
-        .bytes(&src[..4])
-        .bytes(&dst[..4])
-        .word(u16::from(protocol))
-        .word(length)
+    pseudo(&src[..4], &dst[..4], protocol, u32::from(length))
 }
 
 /// The sum of an IPv6 pseudo header.
 #[inline]
 pub fn pseudo_v6(src: &[u8], dst: &[u8], protocol: u8, length: u32) -> Sum {
-    Sum::ZERO
-        .bytes(&src[..16])
-        .bytes(&dst[..16])
-        .word((length >> 16) as u16)
-        .word(length as u16)
-        .word(u16::from(protocol))
+    pseudo(&src[..16], &dst[..16], protocol, length)
+}
+
+#[inline]
+fn pseudo(src: &[u8], dst: &[u8], protocol: u8, length: u32) -> Sum {
+    // Both addresses span whole words. Sum the addresses and fields before folding once.
+    let words = backend::scalar_window::<false>(src, &mut [])
+        + backend::scalar_window::<false>(dst, &mut [])
+        + u32::from(u16::from(protocol).to_be())
+        + u32::from(((length >> 16) as u16).to_be())
+        + u32::from((length as u16).to_be());
+    Sum {
+        native: backend::fold(words),
+        odd: false,
+    }
 }
 
 /// Copies `src` into `dst`, which must have the same length, and sums the bytes on the way.
@@ -207,6 +212,27 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn pseudo_headers_match_their_network_bytes(
+            src in any::<[u8; 16]>(), dst in any::<[u8; 16]>(),
+            protocol in any::<u8>(), length in any::<u32>(),
+        ) {
+            let v4_length = length as u16;
+            let mut v4 = [0; 12];
+            v4[..4].copy_from_slice(&src[..4]);
+            v4[4..8].copy_from_slice(&dst[..4]);
+            v4[9] = protocol;
+            v4[10..].copy_from_slice(&v4_length.to_be_bytes());
+            prop_assert_eq!(pseudo_v4(&src, &dst, protocol, v4_length), Sum::ZERO.bytes(&v4));
+
+            let mut v6 = [0; 40];
+            v6[..16].copy_from_slice(&src);
+            v6[16..32].copy_from_slice(&dst);
+            v6[32..36].copy_from_slice(&length.to_be_bytes());
+            v6[39] = protocol;
+            prop_assert_eq!(pseudo_v6(&src, &dst, protocol, length), Sum::ZERO.bytes(&v6));
+        }
+
         #[test]
         fn matches_the_reference(data in proptest::collection::vec(any::<u8>(), 0..4096), skip in 0usize..16) {
             let data = &data[skip.min(data.len())..];

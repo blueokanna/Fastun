@@ -7,14 +7,14 @@
 
 use core::ops::{DerefMut, Range};
 
-use crate::WireError;
-use crate::checksum::Sum;
-use crate::packet::{
+use crate::wire::WireError;
+use crate::wire::checksum::Sum;
+use crate::wire::packet::{
     CWR, Checksum, FIN, Gso, GsoKind, Head, PSH, Packet, TCP, TCP_CHECKSUM, UDP, UDP_CHECKSUM,
     adjust_partial, complete, invalid, ipv4_header_checksum, link_len, read_u16, transport_of,
     write_u16,
 };
-use crate::packet::{Parts, each_in, field_value, sum_in};
+use crate::wire::packet::{Parts, each_in, field_value, sum_in};
 
 /// The longest headers a segment can repeat: IPv6 with extension headers and TCP options.
 pub(crate) const MAX_HEADER: usize = 256;
@@ -438,7 +438,7 @@ impl<'a> Frame<'a> {
     }
 
     /// A frame whose layout was checked when it was read: `link`, `checksum` and `gso` as
-    /// [`crate::Framing::decode`] gave them for these bytes. With anything else, cutting the
+    /// [`crate::wire::Framing::decode`] gave them for these bytes. With anything else, cutting the
     /// frame panics.
     pub fn trusted(
         data: &'a mut [u8],
@@ -597,8 +597,8 @@ pub(crate) mod tests {
     use std::io::IoSliceMut;
 
     use super::*;
-    use crate::packet::build::{Flow, payload};
-    use crate::packet::{ACK, Transport, pseudo};
+    use crate::wire::packet::build::{Flow, payload};
+    use crate::wire::packet::{ACK, Transport, pseudo};
 
     /// Builds a segment the way the kernel hands it over: headers for the whole payload, a
     /// partial checksum, and the packets it stands for, made one by one.

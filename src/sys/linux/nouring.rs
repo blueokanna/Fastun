@@ -2,7 +2,7 @@
 
 use crate::os::{Result, fd::RawFd};
 
-use fastun_wire::Writes as List;
+use crate::wire::Writes as List;
 
 use crate::device::Options;
 use crate::io::{Filled, ReaderStats, WriterStats};

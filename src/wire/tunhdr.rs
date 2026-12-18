@@ -4,14 +4,14 @@
 //! segment's checksum field holds the pseudo header without the length, which a read adds, as the
 //! cut expects it there. On a write the system fills in the checksum field itself.
 
-use crate::WireError;
-use crate::cut::segment_header_len;
-use crate::packet::{
+use crate::wire::WireError;
+use crate::wire::cut::segment_header_len;
+use crate::wire::packet::{
     CWR, Checksum, Gso, GsoKind, TCP, TCP_CHECKSUM, UDP, UDP_CHECKSUM, adjust_partial, invalid,
     read_u16, transport_of, write_u16,
 };
-use crate::packet::{Head, Transport, link_len_head};
-use crate::vnet;
+use crate::wire::packet::{Head, Transport, link_len_head};
+use crate::wire::vnet;
 
 pub(crate) const LEN: usize = 8;
 
@@ -73,7 +73,7 @@ pub(crate) fn describe(
         let header = data
             .get_mut(link..transport)
             .ok_or_else(|| invalid("the IPv4 header is cut off"))?;
-        crate::packet::ipv4_header_checksum(header);
+        crate::wire::packet::ipv4_header_checksum(header);
     }
     if flags & TRANSPORT == 0 {
         return Ok((Checksum::Unverified, None));
@@ -178,7 +178,7 @@ pub(crate) fn encode(header: &vnet::Header, out: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::packet::build::{Flow, payload};
+    use crate::wire::packet::build::{Flow, payload};
     use alloc::{vec, vec::Vec};
 
     fn head(flags: u16, mss: u16) -> [u8; LEN] {

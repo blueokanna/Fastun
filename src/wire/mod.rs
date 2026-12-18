@@ -1,14 +1,7 @@
 //! Device framing, Internet checksums and in-place segmentation.
 //!
 //! [`PlanStorage`] supplies all memory for a batch, including coalescing and segmentation.
-//! With `alloc`, the same planner can grow its buffers on demand.
-
-#![no_std]
-
-#[cfg(any(feature = "alloc", test))]
-extern crate alloc;
-#[cfg(any(feature = "std", test))]
-extern crate std;
+//! With `wire-alloc`, the same planner can grow its buffers on demand.
 
 pub mod checksum;
 mod cut;
@@ -24,7 +17,7 @@ pub use packet::{Checksum, Gso, GsoKind, Packet, Parts, Pieces};
 pub use plan::{
     BatchLimits, MAX_PIECES, PlanStorage, Planned, Planner, Takes, Vectored, Writes, gather_into,
 };
-#[cfg(feature = "alloc")]
+#[cfg(feature = "wire-alloc")]
 pub use plan::{Plan, gather};
 
 /// Invalid framing, packet metadata or packet buffer size.

@@ -13,7 +13,7 @@ cargo-fuzz = true
 
 [dependencies]
 arbitrary = { version = "1", features = ["derive"] }
-fastun-wire = { path = "../wire", version = "0.1.0" }
+fastun = { path = "..", version = "0.1.0", default-features = false, features = ["wire-alloc"] }
 libfuzzer-sys = "0.4"
 
 [workspace]
