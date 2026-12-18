@@ -374,6 +374,8 @@ impl IoVecs {
             } else {
                 status = (|| {
                     if count == INLINE {
+                        // A previous call can unwind before clearing the heap buffer.
+                        self.clear();
                         // SAFETY: every inline entry was initialized by a preceding visit.
                         let head =
                             unsafe { core::slice::from_raw_parts(inline.as_ptr().cast(), INLINE) };
@@ -515,6 +517,43 @@ pub(crate) fn gone(code: i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_os = "ios"))]
+    #[test]
+    fn vectored_writes_reuse_the_buffer_across_frame_sizes() {
+        use crate::wire::{BatchLimits, Framing, Prefix};
+        use std::os::{fd::AsRawFd, unix::net::UnixDatagram};
+
+        let (sender, receiver) = UnixDatagram::pair().unwrap();
+        receiver
+            .set_read_timeout(Some(core::time::Duration::from_secs(1)))
+            .unwrap();
+        let takes = Takes {
+            framing: Framing {
+                ethernet: false,
+                prefix: Prefix::None,
+            },
+            tcp: false,
+            udp: false,
+            udp_max_segments: 0,
+            max_frame: 1500,
+        };
+        let mut iov = IoVecs::default();
+        let mut stats = WriterStats::default();
+        let mut received = [0; 32];
+        for (round, count) in [1, 8, 9, 17, 1, 9].into_iter().enumerate() {
+            let data: [u8; 17] = core::array::from_fn(|i| (round * 17 + i) as u8);
+            let pieces: [&[u8]; 17] = data.each_ref().map(core::slice::from_ref);
+            let list = takes
+                .vectored(BatchLimits::default(), &pieces[..count])
+                .unwrap();
+            iov.write_frame(sender.as_raw_fd(), &list, 0, &mut stats)
+                .unwrap();
+            let len = receiver.recv(&mut received).unwrap();
+            assert_eq!(&received[..len], &data[..count]);
+        }
+        assert_eq!(stats.calls, 6);
+    }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
