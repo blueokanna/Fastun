@@ -1,9 +1,11 @@
-use std::fmt;
-use std::io;
-use std::marker::PhantomData;
-use std::net::{IpAddr, Ipv4Addr};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use crate::os as io;
+#[cfg(unix)]
+use crate::os::fd::{BorrowedFd, OwnedFd};
+use alloc::{format, string::String, sync::Arc, vec::Vec};
+use core::fmt;
+use core::marker::PhantomData;
+use core::net::{IpAddr, Ipv4Addr};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use ipnet::IpNet;
 
@@ -538,7 +540,8 @@ impl<L: Layer> Device<L> {
         self.tunnel.set_name(name)
     }
 
-    /// The interface index.
+    /// The interface index. On Linux and Android this is zero when the interface of an
+    /// adopted descriptor cannot be verified. The queue still supports packet I/O.
     pub fn index(&self) -> u32 {
         self.tunnel.interface().index()
     }
@@ -754,7 +757,8 @@ where
     /// a verified network namespace that matches the calling thread. OpenBSD retains existing
     /// `tun_hdr` offloads. The queue strips the device's address-family prefix on receive.
     /// On Android, configure the VPN through `VpnService.Builder` before adopting its descriptor.
-    pub fn from_fd(fd: std::os::fd::OwnedFd) -> io::Result<(Device<L>, Queue<L>)> {
+    pub fn from_fd(fd: OwnedFd) -> io::Result<(Device<L>, Queue<L>)> {
+        #[cfg(feature = "std")]
         use std::os::fd::AsRawFd;
 
         sys::set_cloexec(fd.as_raw_fd())?;
@@ -779,7 +783,7 @@ where
     L::Tunnel: sys::Descriptors,
 {
     /// The descriptor of queue `queue`.
-    pub fn queue_fd(&self, queue: usize) -> io::Result<std::os::fd::BorrowedFd<'_>> {
+    pub fn queue_fd(&self, queue: usize) -> io::Result<BorrowedFd<'_>> {
         sys::Descriptors::queue_fd(&*self.tunnel, queue)
     }
 
@@ -788,7 +792,7 @@ where
     /// exist or when the queue is another device's. NetBSD keeps the interface after the
     /// descriptor is closed; a device that [`Device::from_fd`] made of it removes it once told
     /// [`Device::set_persist`]`(false)`.
-    pub fn into_fd(self, queue: Queue<L>) -> Result<std::os::fd::OwnedFd, (Device<L>, Queue<L>)> {
+    pub fn into_fd(self, queue: Queue<L>) -> Result<OwnedFd, (Device<L>, Queue<L>)> {
         if !Arc::ptr_eq(&self.tunnel, &queue.tunnel) {
             return Err((self, queue));
         }

@@ -1,8 +1,10 @@
 //! What each system brings: its devices, the interface behind a device, and how the ends of a
 //! queue move frames and wait.
 
-use std::io;
-use std::sync::Arc;
+use crate::os as io;
+#[cfg(unix)]
+use crate::os::fd::{BorrowedFd, OwnedFd};
+use alloc::{format, sync::Arc};
 
 use crate::device::{Offload, Options, Up};
 use crate::io::{Sink, Source};
@@ -167,10 +169,10 @@ pub trait Tunnel: Send + Sync + Sized + 'static {
 #[cfg(unix)]
 pub trait Descriptors: Tunnel {
     /// The descriptor of queue `queue`.
-    fn queue_fd(&self, queue: usize) -> io::Result<std::os::fd::BorrowedFd<'_>>;
+    fn queue_fd(&self, queue: usize) -> io::Result<BorrowedFd<'_>>;
 
     /// The descriptor of a device with one queue; the device back if it has more.
-    fn into_fd(self) -> Result<std::os::fd::OwnedFd, Self>;
+    fn into_fd(self) -> Result<OwnedFd, Self>;
 }
 
 /// A device that can be made of a descriptor that something else opened.
@@ -178,5 +180,5 @@ pub trait Descriptors: Tunnel {
 pub trait Adopt: Tunnel {
     /// Wraps the descriptor of a device that carries Ethernet frames if `ethernet`, IP packets
     /// otherwise; fails for a descriptor of the other kind.
-    fn adopt(fd: std::os::fd::OwnedFd, ethernet: bool) -> io::Result<Self>;
+    fn adopt(fd: OwnedFd, ethernet: bool) -> io::Result<Self>;
 }

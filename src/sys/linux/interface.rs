@@ -1,32 +1,51 @@
 //! A Linux interface by its index, configured over rtnetlink like any other.
 
-use std::fs::{self, File};
-use std::io::{Error, ErrorKind, Result};
-use std::net::{IpAddr, Ipv4Addr};
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::MetadataExt;
+use crate::os::{
+    Error, ErrorKind, Result,
+    fd::{BorrowedFd, OwnedFd},
+};
+use alloc::{string::String, vec::Vec};
+use core::net::{IpAddr, Ipv4Addr};
+#[cfg(feature = "std")]
+use std::os::fd::{AsRawFd, FromRawFd};
 
 use ipnet::IpNet;
 
 use super::netlink::Netlink;
-use super::refused_to_application;
+use super::{metadata, refused_to_application};
 use crate::device::Address;
 use crate::sys::unix::{copy_name, index_of, read_name};
 
-const THREAD_NETWORK_NAMESPACE: &str = "/proc/thread-self/ns/net";
-const TUNGETDEVNETNS: libc::Ioctl = 0x54e3;
+const THREAD_NETWORK_NAMESPACE: &core::ffi::CStr = c"/proc/thread-self/ns/net";
 
 // The descriptor prevents namespace inode reuse while an interface index is cached.
-pub(super) struct NetworkNamespace(File);
+pub(super) struct NetworkNamespace(OwnedFd);
 
 impl NetworkNamespace {
     pub(super) fn current() -> Result<Self> {
-        File::open(THREAD_NETWORK_NAMESPACE).map(Self)
+        // SAFETY: the path is NUL-terminated and no creation mode is needed.
+        let fd = unsafe {
+            libc::open(
+                THREAD_NETWORK_NAMESPACE.as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(Error::last_os_error());
+        }
+        // SAFETY: open returned a new descriptor owned by this call.
+        Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
     }
 
     fn for_device(fd: BorrowedFd<'_>) -> Result<Option<Self>> {
-        // SAFETY: the ioctl takes no argument and returns a new namespace descriptor.
-        let namespace = unsafe { libc::ioctl(fd.as_raw_fd(), TUNGETDEVNETNS) };
+        // SAFETY: the kernel ignores the argument. Supply it for variadic libc wrappers.
+        let namespace = unsafe {
+            libc::ioctl(
+                fd.as_raw_fd(),
+                libc::TUNGETDEVNETNS,
+                core::ptr::null_mut::<libc::c_void>(),
+            )
+        };
         if namespace < 0 {
             let error = Error::last_os_error();
             return match error.raw_os_error() {
@@ -35,24 +54,23 @@ impl NetworkNamespace {
             };
         }
         // SAFETY: the descriptor returned by the ioctl is owned by this call.
-        Ok(Some(Self(unsafe { File::from_raw_fd(namespace) })))
+        Ok(Some(Self(unsafe { OwnedFd::from_raw_fd(namespace) })))
     }
 
     fn is_current(&self) -> Result<bool> {
-        let current = match fs::metadata(THREAD_NETWORK_NAMESPACE) {
-            Ok(current) => current,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    ErrorKind::NotFound | ErrorKind::PermissionDenied
-                ) =>
-            {
-                return Ok(false);
-            }
-            Err(error) => return Err(error),
-        };
-        let namespace = self.0.metadata()?;
-        Ok((namespace.dev(), namespace.ino()) == (current.dev(), current.ino()))
+        // stat64 avoids truncating nsfs inode numbers on 32-bit ABIs.
+        // SAFETY: stat64 is plain data and the path is a live C string.
+        let mut current: libc::stat64 = unsafe { core::mem::zeroed() };
+        // SAFETY: current is writable and correctly aligned.
+        if unsafe { libc::stat64(THREAD_NETWORK_NAMESPACE.as_ptr(), &mut current) } < 0 {
+            let error = Error::last_os_error();
+            return match error.kind() {
+                ErrorKind::NotFound | ErrorKind::PermissionDenied => Ok(false),
+                _ => Err(error),
+            };
+        }
+        let namespace = metadata(self.0.as_raw_fd())?;
+        Ok((namespace.st_dev, namespace.st_ino) == (current.st_dev, current.st_ino))
     }
 }
 
@@ -210,7 +228,7 @@ impl Interface {
 
     fn request(&self) -> Result<libc::ifreq> {
         // SAFETY: `ifreq` is plain old data.
-        let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
+        let mut request: libc::ifreq = unsafe { core::mem::zeroed() };
         copy_name(&self.name()?, &mut request.ifr_name)?;
         Ok(request)
     }
@@ -240,11 +258,11 @@ fn ioctl(request: libc::c_ulong, argument: &mut libc::ifreq) -> Result<()> {
 
 fn sockaddr_v4(ip: Ipv4Addr) -> libc::sockaddr {
     // SAFETY: plain old data.
-    let mut address: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    let mut address: libc::sockaddr_in = unsafe { core::mem::zeroed() };
     address.sin_family = libc::AF_INET as libc::sa_family_t;
     address.sin_addr.s_addr = u32::from(ip).to_be();
     // SAFETY: a `sockaddr_in` is as large as a `sockaddr`.
-    unsafe { std::mem::transmute::<libc::sockaddr_in, libc::sockaddr>(address) }
+    unsafe { core::mem::transmute::<libc::sockaddr_in, libc::sockaddr>(address) }
 }
 
 /// # Safety
@@ -254,7 +272,7 @@ unsafe fn ipv4_of(address: &libc::sockaddr) -> Ipv4Addr {
     // SAFETY: the caller says it is a `sockaddr_in`, which is no larger than a `sockaddr`; it is
     // read where it lies, which a `sockaddr_in` need not be aligned for.
     let address = unsafe {
-        std::ptr::read_unaligned((address as *const libc::sockaddr).cast::<libc::sockaddr_in>())
+        core::ptr::read_unaligned((address as *const libc::sockaddr).cast::<libc::sockaddr_in>())
     };
     Ipv4Addr::from(u32::from_be(address.sin_addr.s_addr))
 }

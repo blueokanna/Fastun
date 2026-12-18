@@ -4,22 +4,39 @@
 
 `fastun` provides TUN queues for IP packets and TAP queues for Ethernet frames. Applications can read a batch of borrowed frames, forward packets with their offload metadata, or receive individual packets with checksums completed in software.
 
-The packet engine, `fastun-wire`, also runs on `no_std` targets without a heap. Both crates use the same framing, checksum and transmit code.
+Linux and Android support synchronous device I/O with `no_std` and `alloc`. The packet engine, `fastun-wire`, also runs without a heap. Both crates use the same framing, checksum and transmit code.
 
 ## Choosing a build
 
 | Configuration for `fastun` | Available APIs |
 | --- | --- |
 | `default-features = false` | `fastun::wire` with framing, checksums, in-place segmentation, coalescing and fixed-capacity transmit planning |
-| `default-features = false, features = ["alloc"]` | Adds `wire::Plan` with reusable growable buffers and `wire::gather`. The application supplies the allocator. |
-| Default `std` | Adds interface configuration, device queues, blocking calls and nonblocking `try_*` calls |
+| `default-features = false, features = ["alloc"]` | Adds `wire::Plan` and `wire::gather`. On Linux and Android it also enables interface configuration, queues, `blocking_*` and `try_*` calls. |
+| Default `std` | Enables all supported host backends, standard I/O types and the `async` and `poll_*` APIs |
 | `tokio` or `async-io` | Unix readiness notifications. Tokio requires a runtime with I/O enabled. Windows uses native events. |
 | `uring` | Registered-buffer I/O on 64-bit Linux 6.4 or later, subject to kernel support and process limits |
 | `bytes` or `futures` | `OwnedFrame` conversion to `Bytes`. `futures` also enables `bytes` and adds `PacketStream` and `PacketSink`. |
 
-`fastun-wire` defaults to `alloc`. Disable its default features for fixed storage only. Neither packet-only build has third-party runtime dependencies. The default device build uses `ipnet` for network prefixes and either `libc` or `windows-sys` for system calls. Linux and Android configure interfaces directly over `NETLINK_ROUTE`.
+`fastun-wire` defaults to `alloc`. Disable its default features for fixed storage only. Both configurations of `fastun-wire` have no third-party runtime dependencies. The device layer uses `ipnet` for network prefixes and `libc` or `windows-sys` for system calls.
 
 ![Packet processing, storage options and host device I/O](assets/architecture.svg)
+
+### Linux and Android without `std`
+
+```toml
+[dependencies]
+fastun = { version = "0.1", default-features = false, features = ["alloc"] }
+```
+
+Both builds use the same TUN driver, `NETLINK_ROUTE` configuration and queue implementation. Import `ErrorKind`, `IoSlice` and `IoSliceMut` from `fastun::os`, and `OwnedFd` from `fastun::os::fd`. With `std` these paths re-export the standard types. Without `std`, blocking calls use `poll`, a monotonic clock and `eventfd` for interrupts. Runtime adapters and `io_uring` require `std`.
+
+A standalone `no_std` application provides a global allocator and a panic handler and links the system C library with POSIX thread support. The crate builds on stable Rust. Some prebuilt `core` and `alloc` libraries retain unwind references such as `rust_eh_personality` even with `panic = "abort"`. The [standalone device test](tests/nostd/src/main.rs) rebuilds both libraries with the application's panic strategy. On x86-64 Linux with the GNU toolchain, build it with the following commands.
+
+```sh
+rustup toolchain install nightly-2026-11-08 --profile minimal --component rust-src
+cargo +nightly-2026-11-08 build --locked --manifest-path tests/nostd/Cargo.toml \
+  -Zbuild-std=core,alloc --target x86_64-unknown-linux-gnu --release
+```
 
 ## Transmit planning without a heap
 
@@ -31,7 +48,7 @@ Payloads stay in their original slices. Scratch space holds device prefixes and 
 
 ## Device queues
 
-`Tun::builder().build()` and `Tap::builder().build()` return a device and its queues. Each `Queue::split()` produces a `Reader` and a `Writer`. The default receive batch holds up to 64 frames. Use `split_with_capacity` to change it.
+`Tun::builder().build()` and `Tap::builder().build()` return a device and its queues. Each `Queue::split()` produces a `Reader` and a `Writer`. The default receive batch holds up to 64 frames. Use `split_with_capacity` to change it. The table uses async method names. For synchronous I/O, use the corresponding `blocking_*` or `try_*` methods, such as `blocking_recv_packet` and `try_send_vectored`.
 
 | Operation | Behavior |
 | --- | --- |
@@ -69,7 +86,9 @@ Use `LentFrame::data_mut()` for in-place edits that preserve the frame layout. `
 
 Creating and configuring interfaces usually requires network administration privileges. On Windows, supply a trusted `wintun.dll` matching the process architecture through `Builder::wintun` or place it beside the executable. TAP requires the TAP-Windows6 driver.
 
-On supported Unix backends, `Device::from_fd` takes ownership of an `OwnedFd`. On Android, set addresses, routes and MTU through `VpnService.Builder` before passing the descriptor to `Tun::from_fd`. On Linux and Android, operations that use an interface index require the original network namespace, verified through `/proc/thread-self/ns/net`. An adopted queue can still transfer packets when verification is unavailable.
+On supported Unix backends, `Device::from_fd` takes ownership of an `OwnedFd` and sets nonblocking and close-on-exec flags. On Linux and Android, configuration requires the original network namespace, verified through `/proc/thread-self/ns/net`. When an adopted descriptor's interface cannot be verified, `index()` returns zero and operations that need the index return `Unsupported`. Packet I/O remains available.
+
+For an Android app, request VPN consent with `VpnService.prepare`, then configure addresses, routes and MTU with `VpnService.Builder`. After `establish()` succeeds, transfer the descriptor with `ParcelFileDescriptor.detachFd()`. Wrap the returned number **once** in `OwnedFd::from_raw_fd` and pass it to `Tun::from_fd`. Rust closes the descriptor on failure or when its last owner is dropped. An ordinary VPN app receives a single IP queue. TAP, extra queues and system interface configuration require additional privileges.
 
 On Linux, `Uring::Auto` falls back to direct system calls when fixed-buffer I/O is unavailable. `Uring::Required` reports setup and registration failures. An indeterminate submission disables the ring and returns an error. Small batches may use direct system calls in either mode.
 
@@ -80,6 +99,7 @@ Run these checks from the workspace root with the `thumbv6m-none-eabi` target in
 ```sh
 cargo test --locked --workspace --all-features
 cargo test --locked -p fastun-wire --no-default-features
+cargo check --locked -p fastun --no-default-features --features alloc
 cargo check --locked -p fastun --no-default-features --target thumbv6m-none-eabi
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo check --locked --manifest-path fuzz/Cargo.toml
@@ -88,10 +108,13 @@ cargo check --locked --manifest-path fuzz/Cargo.toml
 The ignored suites create interfaces and modify routes. Run them serially on a dedicated host or VM with the required privileges. On Linux, install `iproute2` and enable IPv4 and IPv6 forwarding for the kernel comparison tests.
 
 ```sh
-cargo test --locked -p fastun --all-features --test device --test tap --test kernel -- --ignored --test-threads=1
+cargo test --locked -p fastun --no-default-features --features alloc --test native -- --ignored --test-threads=1
+cargo test --locked -p fastun --all-features --test native --test device --test tap --test kernel -- --ignored --test-threads=1
 ```
 
-On Windows, set `FASTUN_WINTUN` to the absolute DLL path and select `--test windows`. The [CI workflow](.github/workflows/ci.yml) lists the driver versions, platform checks and test commands. Android VPN traffic requires an application running on a device or emulator.
+The [Android test app](tests/nostd/android/Main.java) passes a `VpnService` descriptor to the [Rust library](tests/nostd/src/vpn.rs), verifies IPv4 and IPv6 UDP replies and waits for the VPN to close. The [emulator script](.github/scripts/android.sh) runs the app under its own UID with SELinux enforcing. The Android 15 x86-64 image runs ARM64 app libraries through its native bridge. Privileged TUN and TAP tests run in a private network namespace, including 32-bit tests linked with static Bionic.
+
+On Windows, set `FASTUN_WINTUN` to the absolute DLL path and select `--test windows`. The [CI workflow](.github/workflows/ci.yml) lists the driver versions, platform checks and test commands.
 
 For throughput and latency measurements, build `cargo build --release -p fastun-bench`. Start `fastun-reflect pass` or `fastun-reflect split`, run `fastun-load serve 10.80.0.1` and direct `up`, `down`, `udp` or `echo` to `10.80.0.2`. Record the kernel, CPU, MTU, queue count, packet sizes and negotiated offloads with each result.
 

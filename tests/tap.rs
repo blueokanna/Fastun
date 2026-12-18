@@ -351,7 +351,7 @@ async fn through_reflector(offload: bool, mode: Mode, v6: bool) {
     transfer(nat, 16 << 20, 2).await;
     stop(vec![task]).await;
     let again = retransmitted() - before;
-    let (segments, packets, writes) = counters.get();
+    let (segments, _, _) = counters.get();
     println!(
         "offload {offload} {mode:?} v6 {v6}: {}",
         counters.summary(&device.name().unwrap(), again)
@@ -371,7 +371,7 @@ async fn through_reflector(offload: bool, mode: Mode, v6: bool) {
             );
         }
         if matches!(mode, Mode::Split | Mode::Packets | Mode::Pieces) {
-            assert_joined(packets, writes, again);
+            assert_joined(&counters);
         }
     } else {
         assert_eq!(segments, 0);

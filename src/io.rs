@@ -1,13 +1,15 @@
 //! Queue state, frame loans, readiness and transmit backpressure.
 
-use std::fmt;
-use std::future::poll_fn;
-use std::io::{self, IoSlice, IoSliceMut};
-use std::ops::Range;
-use std::ptr::NonNull;
-use std::sync::Arc;
-use std::task::{Context, Poll, ready};
-use std::time::{Duration, Instant};
+use crate::os::{self as io, Instant, IoSlice, IoSliceMut};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use core::fmt;
+#[cfg(feature = "std")]
+use core::future::poll_fn;
+use core::ops::Range;
+use core::ptr::NonNull;
+#[cfg(feature = "std")]
+use core::task::{Context, Poll, ready};
+use core::time::Duration;
 
 use fastun_wire::{
     BatchLimits, Checksum, Decoded, Frame, Gso, Packet, Parts, Pieces, Plan, Segments, Takes,
@@ -24,6 +26,7 @@ pub use transmit::PendingWrites;
 
 /// How long a reader that finds frames waiting every time it looks keeps its thread before it
 /// hands the thread back to the scheduler.
+#[cfg(feature = "std")]
 const SLICE: Duration = Duration::from_micros(1000);
 
 /// Frames a reader holds per batch unless told otherwise.
@@ -34,6 +37,7 @@ pub trait Wait {
     /// Resolves once the device may have more to read, or room to write, after an attempt
     /// found it had none. Whoever calls makes an attempt after every time this resolves, and
     /// calls again only after an attempt that came up empty.
+    #[cfg(feature = "std")]
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
 
     /// The same, blocking the thread until then, until `signal` is triggered or until
@@ -89,7 +93,7 @@ impl Loan {
     /// is done with, and no other reference to the bytes is alive.
     unsafe fn bytes<'a>(&mut self) -> &'a mut [u8] {
         // SAFETY: the source keeps `len` bytes at `data` valid and to the reader alone.
-        unsafe { std::slice::from_raw_parts_mut(self.data.as_ptr(), self.len) }
+        unsafe { core::slice::from_raw_parts_mut(self.data.as_ptr(), self.len) }
     }
 }
 
@@ -167,11 +171,13 @@ pub trait Sink: Wait + Send {
 
 /// Keeps a reader whose queue never runs empty from holding its thread for good: tasks woken
 /// meanwhile, such as another queue's reader, would wait behind it.
+#[cfg(feature = "std")]
 struct Slice {
     since: Instant,
     waiting: bool,
 }
 
+#[cfg(feature = "std")]
 impl Slice {
     fn new() -> Slice {
         Slice {
@@ -212,9 +218,10 @@ impl Blocking {
         if self.signal().is_some_and(|signal| signal.is_set()) {
             return Err(sys::interrupted());
         }
-        Ok(self
-            .timeout
-            .and_then(|timeout| Instant::now().checked_add(timeout)))
+        match self.timeout {
+            Some(timeout) => Ok(io::now()?.checked_add(timeout)),
+            None => Ok(None),
+        }
     }
 
     fn signal(&self) -> Option<&sys::Signal> {
@@ -293,7 +300,7 @@ impl<L: Layer> Queue<L> {
             ));
         }
         let mut lent = Vec::new();
-        lent.try_reserve_exact(frames).map_err(io::Error::other)?;
+        lent.try_reserve_exact(frames).map_err(io::reserve_error)?;
         let source = self.tunnel.source(self.index, frames)?;
         let sink = self.tunnel.sink(self.index)?;
         let reader = Reader {
@@ -302,6 +309,7 @@ impl<L: Layer> Queue<L> {
             next: 0,
             pending: None,
             dry: false,
+            #[cfg(feature = "std")]
             slice: Slice::new(),
             blocking: Blocking::default(),
             stats: ReaderStats::default(),
@@ -327,9 +335,8 @@ impl<L: Layer> fmt::Debug for Queue<L> {
 
 /// Reads one queue of a device: a batch of frames at a time, or one packet at a time.
 ///
-/// Every way of reading comes in four forms: an `async` method, a `poll_` method for code
-/// that implements futures itself, a `try_` method that never waits, and a `blocking_` method
-/// that blocks the thread and needs no runtime. The asynchronous forms run on Tokio inside a
+/// `try_` methods never wait. `blocking_` methods block the thread without a runtime.
+/// With `std`, `async` and `poll_` methods run on Tokio inside a
 /// Tokio runtime and on async-io elsewhere, depending on the features enabled. Waiting can be
 /// cancelled at any point without losing a frame.
 ///
@@ -344,6 +351,7 @@ pub struct Reader<L: Layer = Ip> {
     pending: Option<io::Error>,
     /// The last read found the device empty, and nothing has said since that it may have more.
     dry: bool,
+    #[cfg(feature = "std")]
     slice: Slice,
     blocking: Blocking,
     stats: ReaderStats,
@@ -352,7 +360,7 @@ pub struct Reader<L: Layer = Ip> {
 /// Writes to one queue of a device: a batch of packets at a time, each in one stretch or in
 /// pieces.
 ///
-/// Every way of writing comes in the same four forms as reading. The writer hands the packets
+/// Writing has the same waiting options as reading. The writer hands the packets
 /// it is given to the device; what the device cannot take yet is copied and written before
 /// anything that comes later, so a call that returns has taken every packet, and cancelling a
 /// wait never loses or repeats one.
@@ -442,12 +450,14 @@ pub struct WriterStats {
 impl<L: Layer> Reader<L> {
     /// Waits for at least one frame and takes every frame that is ready, up to the reader's
     /// capacity.
+    #[cfg(feature = "std")]
     pub async fn recv(&mut self) -> io::Result<Batch<'_>> {
         poll_fn(|cx| self.poll_fill(cx)).await?;
         Ok(self.batch())
     }
 
     /// [`Reader::recv`] for code that polls.
+    #[cfg(feature = "std")]
     pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Batch<'_>>> {
         ready!(self.poll_fill(cx))?;
         Poll::Ready(Ok(self.batch()))
@@ -459,7 +469,7 @@ impl<L: Layer> Reader<L> {
         Ok(self.batch())
     }
 
-    /// [`Reader::recv`], blocking the thread.
+    /// Waits for at least one frame and takes up to one batch.
     pub fn blocking_recv(&mut self) -> io::Result<Batch<'_>> {
         self.blocking_fill()?;
         Ok(self.batch())
@@ -468,11 +478,13 @@ impl<L: Layer> Reader<L> {
     /// Waits for one packet and copies it into `buf`, cut from its segment and with a complete
     /// checksum. Returns its length. A packet longer than `buf` is kept for the next call, which
     /// fails with [`io::ErrorKind::InvalidInput`] until a buffer is large enough.
+    #[cfg(feature = "std")]
     pub async fn recv_packet(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         poll_fn(|cx| self.poll_recv_packet(cx, &mut *buf)).await
     }
 
     /// [`Reader::recv_packet`] for code that polls.
+    #[cfg(feature = "std")]
     pub fn poll_recv_packet(
         &mut self,
         cx: &mut Context<'_>,
@@ -481,22 +493,25 @@ impl<L: Layer> Reader<L> {
         self.poll_recv_vectored(cx, &mut [IoSliceMut::new(buf)])
     }
 
-    /// [`Reader::recv_packet`] without waiting.
+    /// Receives one packet with a complete checksum without waiting.
     pub fn try_recv_packet(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.try_recv_vectored(&mut [IoSliceMut::new(buf)])
     }
 
-    /// [`Reader::recv_packet`], blocking the thread.
+    /// Waits for a packet and copies it with a complete checksum. If `buf` is too small,
+    /// the packet remains available for the next call.
     pub fn blocking_recv_packet(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.blocking_recv_vectored(&mut [IoSliceMut::new(buf)])
     }
 
     /// [`Reader::recv_packet`] into several buffers, filled in order.
+    #[cfg(feature = "std")]
     pub async fn recv_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
         poll_fn(|cx| self.poll_recv_vectored(cx, &mut *bufs)).await
     }
 
     /// [`Reader::recv_vectored`] for code that polls.
+    #[cfg(feature = "std")]
     pub fn poll_recv_vectored(
         &mut self,
         cx: &mut Context<'_>,
@@ -506,29 +521,31 @@ impl<L: Layer> Reader<L> {
         Poll::Ready(self.take_packet(bufs))
     }
 
-    /// [`Reader::recv_vectored`] without waiting.
+    /// Receives one packet into successive buffers without waiting.
     pub fn try_recv_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
         self.try_fill()?;
         self.take_packet(bufs)
     }
 
-    /// [`Reader::recv_vectored`], blocking the thread.
+    /// Waits for one packet and fills the buffers in order.
     pub fn blocking_recv_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
         self.blocking_fill()?;
         self.take_packet(bufs)
     }
 
     /// Waits until a read would not wait. The frames that came in are kept for the next read.
+    #[cfg(feature = "std")]
     pub async fn readable(&mut self) -> io::Result<()> {
         poll_fn(|cx| self.poll_fill(cx)).await
     }
 
     /// [`Reader::readable`] for code that polls.
+    #[cfg(feature = "std")]
     pub fn poll_readable(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.poll_fill(cx)
     }
 
-    /// [`Reader::readable`], blocking the thread.
+    /// Blocks until frames are available and retains them for the next read.
     pub fn blocking_readable(&mut self) -> io::Result<()> {
         self.blocking_fill()
     }
@@ -571,6 +588,7 @@ impl<L: Layer> Reader<L> {
     }
 
     /// Makes frames available, reading if every frame was handed out.
+    #[cfg(feature = "std")]
     fn poll_fill(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if self.holds() {
             return Poll::Ready(Ok(()));
@@ -621,7 +639,9 @@ impl<L: Layer> Reader<L> {
                 self.source.wait(signal, deadline)?;
             } else if signal.is_some_and(|signal| signal.is_set()) {
                 return Err(sys::interrupted());
-            } else if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            } else if let Some(deadline) = deadline
+                && io::now()? >= deadline
+            {
                 return Err(io::ErrorKind::TimedOut.into());
             }
         }
@@ -666,6 +686,7 @@ impl<L: Layer> Writer<L> {
     /// Writes every packet, in order within each flow, and returns once the device has taken
     /// them all. Packets the system refuses one by one are counted in
     /// [`WriterStats::dropped`]. A system error can occur after part of the batch was consumed.
+    #[cfg(feature = "std")]
     pub async fn send(&mut self, packets: &[Packet<'_>]) -> io::Result<()> {
         poll_fn(|cx| self.poll_flush(cx)).await?;
         self.put(packets)?;
@@ -674,6 +695,7 @@ impl<L: Layer> Writer<L> {
 
     /// Takes the packets: what the device takes at once is written, the rest is copied and
     /// written first by later calls. Pending only while packets of an earlier call wait.
+    #[cfg(feature = "std")]
     pub fn poll_send(
         &mut self,
         cx: &mut Context<'_>,
@@ -683,14 +705,15 @@ impl<L: Layer> Writer<L> {
         Poll::Ready(self.put(packets))
     }
 
-    /// [`Writer::poll_send`] without waiting: takes nothing and fails with
-    /// [`io::ErrorKind::WouldBlock`] while packets of an earlier call wait.
+    /// Submits a batch without waiting and retains its unwritten suffix. Returns
+    /// [`io::ErrorKind::WouldBlock`] before accepting it if an earlier batch still waits.
     pub fn try_send(&mut self, packets: &[Packet<'_>]) -> io::Result<()> {
         self.try_flush()?;
         self.put(packets)
     }
 
-    /// [`Writer::send`], blocking the thread.
+    /// Writes the batch and waits for pending writes. Check [`WriterStats::dropped`]
+    /// for packets refused by the device. Errors may follow partial delivery.
     pub fn blocking_send(&mut self, packets: &[Packet<'_>]) -> io::Result<()> {
         let deadline = self.blocking.start()?;
         self.blocking_flush(deadline)?;
@@ -704,6 +727,7 @@ impl<L: Layer> Writer<L> {
     /// [`Writer::send`] does with packets, joining runs of a flow, cutting segments and
     /// completing checksums, is done with these without putting their bytes together. A packet
     /// may come in up to 1023 pieces, its head counted.
+    #[cfg(feature = "std")]
     pub async fn send_pieces<B: AsRef<[u8]>>(
         &mut self,
         packets: &[Pieces<'_, B>],
@@ -715,6 +739,7 @@ impl<L: Layer> Writer<L> {
 
     /// [`Writer::send_pieces`] for code that polls, taking the packets as [`Writer::poll_send`]
     /// does.
+    #[cfg(feature = "std")]
     pub fn poll_send_pieces<B: AsRef<[u8]>>(
         &mut self,
         cx: &mut Context<'_>,
@@ -724,13 +749,13 @@ impl<L: Layer> Writer<L> {
         Poll::Ready(self.put(packets))
     }
 
-    /// [`Writer::send_pieces`] without waiting, as [`Writer::try_send`].
+    /// [`Writer::try_send`] for packets split across slices.
     pub fn try_send_pieces<B: AsRef<[u8]>>(&mut self, packets: &[Pieces<'_, B>]) -> io::Result<()> {
         self.try_flush()?;
         self.put(packets)
     }
 
-    /// [`Writer::send_pieces`], blocking the thread.
+    /// [`Writer::blocking_send`] for packets split across slices.
     pub fn blocking_send_pieces<B: AsRef<[u8]>>(
         &mut self,
         packets: &[Pieces<'_, B>],
@@ -744,6 +769,7 @@ impl<L: Layer> Writer<L> {
     /// Writes one packet whose bytes come in pieces, such as a header and a payload, without
     /// joining them first. Its checksums are taken as they are. A packet may come in up to 1023
     /// pieces that are not empty.
+    #[cfg(feature = "std")]
     pub async fn send_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<()> {
         poll_fn(|cx| self.poll_flush(cx)).await?;
         self.put_vectored(bufs)?;
@@ -752,6 +778,7 @@ impl<L: Layer> Writer<L> {
 
     /// [`Writer::send_vectored`] for code that polls, taking the packet as
     /// [`Writer::poll_send`] does.
+    #[cfg(feature = "std")]
     pub fn poll_send_vectored(
         &mut self,
         cx: &mut Context<'_>,
@@ -761,13 +788,13 @@ impl<L: Layer> Writer<L> {
         Poll::Ready(self.put_vectored(bufs))
     }
 
-    /// [`Writer::send_vectored`] without waiting, as [`Writer::try_send`].
+    /// Submits the slices as one packet without waiting or modifying its checksums.
     pub fn try_send_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<()> {
         self.try_flush()?;
         self.put_vectored(bufs)
     }
 
-    /// [`Writer::send_vectored`], blocking the thread.
+    /// Writes up to 1,023 nonempty slices as one packet with its existing checksums.
     pub fn blocking_send_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<()> {
         let deadline = self.blocking.start()?;
         self.blocking_flush(deadline)?;
@@ -777,16 +804,18 @@ impl<L: Layer> Writer<L> {
 
     /// Waits until the device has taken every packet handed in so far, so that the next send
     /// is taken without waiting.
+    #[cfg(feature = "std")]
     pub async fn writable(&mut self) -> io::Result<()> {
         poll_fn(|cx| self.poll_flush(cx)).await
     }
 
     /// [`Writer::writable`] for code that polls.
+    #[cfg(feature = "std")]
     pub fn poll_writable(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.poll_flush(cx)
     }
 
-    /// [`Writer::writable`], blocking the thread.
+    /// Blocks until the writer has drained its pending batch.
     pub fn blocking_writable(&mut self) -> io::Result<()> {
         self.blocking_flush(self.blocking.start()?)
     }
@@ -838,7 +867,7 @@ impl<L: Layer> Writer<L> {
     ///
     /// Each writer hands the device its packets in the order it was given them. Between two
     /// writers there is no order: a flow whose packets have to arrive in order goes through
-    /// one writer at a time, and moves to another only once [`Writer::writable`] has said that
+    /// one writer at a time, and moves to another only once [`Writer::blocking_writable`] has said that
     /// the device took everything the first was given.
     ///
     /// On the Apple systems the writers of a TUN interface take turns at the system call:
@@ -870,6 +899,7 @@ impl<L: Layer> Writer<L> {
             .submit(&mut self.sink, &list, list.wire_bytes(), 1, &mut self.stats)
     }
 
+    #[cfg(feature = "std")]
     fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         while !self.backlog.is_empty() {
             ready!(self.sink.poll_ready(cx))?;
@@ -987,7 +1017,7 @@ impl<'a> LentFrame<'a> {
     }
 }
 
-impl<'a> std::ops::Deref for LentFrame<'a> {
+impl<'a> core::ops::Deref for LentFrame<'a> {
     type Target = Frame<'a>;
 
     fn deref(&self) -> &Frame<'a> {
@@ -1002,7 +1032,7 @@ impl OwnedFrame {
             OwnedBytes::Copied(bytes) => bytes,
             // SAFETY: into_owned checked the range. The pool cannot reuse the block while held.
             OwnedBytes::Pooled { block, range } => unsafe {
-                std::slice::from_raw_parts(block.start().as_ptr().add(range.start), range.len())
+                core::slice::from_raw_parts(block.start().as_ptr().add(range.start), range.len())
             },
         }
     }
@@ -1014,7 +1044,10 @@ impl OwnedFrame {
             // SAFETY: this frame owns the only loan of the checked range. The reader
             // replaces its slot before writing to a block with an outstanding owner.
             OwnedBytes::Pooled { block, range } => unsafe {
-                std::slice::from_raw_parts_mut(block.start().as_ptr().add(range.start), range.len())
+                core::slice::from_raw_parts_mut(
+                    block.start().as_ptr().add(range.start),
+                    range.len(),
+                )
             },
         }
     }
@@ -1191,6 +1224,7 @@ mod tests {
         struct OneWrite(usize);
 
         impl Wait for OneWrite {
+            #[cfg(feature = "std")]
             fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
                 Poll::Ready(Ok(()))
             }

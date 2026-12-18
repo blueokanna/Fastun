@@ -1,7 +1,7 @@
 //! Length-delimited Linux UAPI records. Headers and integer attributes use native
 //! byte order. No casts or alignment assumptions are made about receive buffers.
 
-use std::io::{Error, ErrorKind, Result};
+use crate::os::{Error, ErrorKind, Result};
 
 pub(super) const HEADER: usize = 16;
 const ATTRIBUTE: usize = 4;
@@ -171,6 +171,7 @@ impl Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::{borrow::ToOwned, vec, vec::Vec};
 
     fn reply(kind: u16, seq: u32, flags: u16, body: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();

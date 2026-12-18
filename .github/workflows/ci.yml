@@ -21,9 +21,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - run: rustup component add rustfmt clippy
       - run: cargo fmt --all --check
+      - run: cargo fmt --manifest-path tests/nostd/Cargo.toml --check
       - run: cargo fmt --manifest-path fuzz/Cargo.toml --check
       - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - run: cargo clippy --locked -p fastun --no-default-features --features alloc --all-targets -- -D warnings
+      - run: cargo clippy --locked --manifest-path tests/nostd/Cargo.toml --release -- -D warnings
       - run: cargo clippy --locked -p fastun-wire --no-default-features -- -D warnings
+      - run: cargo doc --locked -p fastun --no-default-features --features alloc --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
       - run: cargo doc --locked --workspace --no-deps --all-features
         env:
           RUSTDOCFLAGS: -D warnings
@@ -32,18 +38,34 @@ jobs:
       - run: rustup toolchain install 1.88.0 --profile minimal --no-self-update
       - run: cargo +1.88.0 check --locked -p fastun --all-features
       - run: cargo +1.88.0 check --locked -p fastun --no-default-features
+      - run: cargo +1.88.0 check --locked -p fastun --no-default-features --features alloc
 
   native:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15, windows-2025]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2025]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - run: cargo test --workspace --all-features --locked
       - run: cargo check -p fastun --locked
+      - name: Linux synchronous devices without std
+        if: runner.os == 'Linux'
+        run: |
+          cargo test --locked -p fastun --no-default-features --features alloc --lib
+          cargo test --locked -p fastun --no-default-features --features alloc \
+            --config 'target."cfg(target_os = \"linux\")".runner = ["sudo", "--"]' \
+            --test native -- --ignored --test-threads=1
+      - name: Standalone Linux device test without the Rust test harness
+        if: runner.os == 'Linux'
+        run: |
+          rustup toolchain install nightly-2026-11-08 --profile minimal --component rust-src --no-self-update
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          cargo +nightly-2026-11-08 build --manifest-path tests/nostd/Cargo.toml --locked \
+            -Zbuild-std=core,alloc --target "$host" --release
+          sudo timeout 30 "tests/nostd/target/$host/release/fastun-nostd-test"
       - name: Enable forwarding for kernel tests
         if: runner.os == 'Linux'
         run: sudo sysctl -w net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1
@@ -52,7 +74,7 @@ jobs:
         run: >
           cargo test --locked -p fastun --all-features
           --config 'target."cfg(target_os = \"linux\")".runner = ["sudo", "--"]'
-          --test device --test tap --test kernel -- --ignored --test-threads=1
+          --test native --test device --test tap --test kernel -- --ignored --test-threads=1
       - name: macOS utun and feth
         if: runner.os == 'macOS'
         run: >-
@@ -89,7 +111,7 @@ jobs:
       - run: rustup target add thumbv6m-none-eabi x86_64-unknown-none aarch64-unknown-none-softfloat wasm32-unknown-unknown x86_64-unknown-freebsd x86_64-unknown-netbsd x86_64-unknown-illumos
       - run: cargo test --locked -p fastun-wire --no-default-features
       - run: cargo check --locked -p fastun --no-default-features --target thumbv6m-none-eabi --target x86_64-unknown-none --target aarch64-unknown-none-softfloat --target wasm32-unknown-unknown
-      - run: cargo check --locked -p fastun --no-default-features --features alloc --target thumbv6m-none-eabi
+      - run: cargo check --locked -p fastun --no-default-features --features alloc --target thumbv6m-none-eabi --target x86_64-unknown-none --target aarch64-unknown-none-softfloat --target wasm32-unknown-unknown
       - run: cargo check --locked -p fastun --all-features --target x86_64-unknown-freebsd
       - run: cargo check --locked -p fastun --all-features --target x86_64-unknown-netbsd
       - run: cargo check --locked -p fastun --all-features --target x86_64-unknown-illumos
@@ -100,15 +122,42 @@ jobs:
       matrix:
         target: [aarch64-linux-android, armv7-linux-androideabi, i686-linux-android, x86_64-linux-android]
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
+    env:
+      FASTUN_TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - run: rustup target add "$FASTUN_TARGET"
-        env:
-          FASTUN_TARGET: ${{ matrix.target }}
       - run: cargo check --locked -p fastun --all-features --all-targets --target "$FASTUN_TARGET"
-        env:
-          FASTUN_TARGET: ${{ matrix.target }}
+      - run: cargo check --locked -p fastun --no-default-features --features alloc --target "$FASTUN_TARGET"
+      - name: Link native test binaries with the Android NDK
+        run: |
+          compiler=${FASTUN_TARGET/armv7-/armv7a-}
+          key=${FASTUN_TARGET^^}
+          export "CARGO_TARGET_${key//-/_}_LINKER=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/${compiler}24-clang"
+          args=(--locked -p fastun --release --target "$FASTUN_TARGET" --no-run --message-format=json --lib)
+          cargo test "${args[@]}" --no-default-features --features alloc --test native > "$RUNNER_TEMP/alloc.jsonl"
+          cargo test "${args[@]}" --all-features --test native --test device --test tap > "$RUNNER_TEMP/std.jsonl"
+          rustup toolchain install nightly-2026-11-08 --profile minimal --component rust-src --no-self-update
+          cargo +nightly-2026-11-08 build --manifest-path tests/nostd/Cargo.toml --locked \
+            -Zbuild-std=core,alloc --target "$FASTUN_TARGET" --release
+          cargo +nightly-2026-11-08 rustc --manifest-path tests/nostd/Cargo.toml --locked \
+            -Zbuild-std=core,alloc --target "$FASTUN_TARGET" --release --lib --crate-type cdylib \
+            -- -Clink-arg=-Wl,-z,defs -Clink-arg=-Wl,-z,max-page-size=16384
+      - name: Link 32-bit device tests for the 64-bit Android emulator
+        if: matrix.target == 'x86_64-linux-android'
+        run: |
+          # The emulator kernel supports i686, but its system image only ships 64-bit Bionic.
+          rustup target add i686-linux-android
+          cc="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/i686-linux-android24-clang"
+          builtins=$("$cc" --print-libgcc-file-name)
+          export CARGO_TARGET_I686_LINUX_ANDROID_LINKER="$cc"
+          export CARGO_TARGET_I686_LINUX_ANDROID_RUSTFLAGS="-Ctarget-feature=+crt-static -Clink-arg=$builtins"
+          cargo test --locked -p fastun --release --target i686-linux-android --no-run --message-format=json \
+            --no-default-features --features alloc --lib --test native > "$RUNNER_TEMP/i686.jsonl"
+      - name: Android 15 VPN app and native device tests
+        if: matrix.target == 'x86_64-linux-android' || matrix.target == 'aarch64-linux-android'
+        run: bash .github/scripts/android.sh
 
   ios:
     runs-on: macos-15

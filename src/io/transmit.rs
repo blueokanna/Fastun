@@ -1,6 +1,7 @@
 //! Ordered ownership of the suffix left behind by a short device batch.
 
-use std::io;
+use crate::os as io;
+use alloc::vec::Vec;
 
 use fastun_wire::Writes;
 
@@ -49,10 +50,10 @@ impl Backlog {
         // Allocation failure must occur before the device can consume a prefix of this batch.
         self.bytes
             .try_reserve_exact(wire_bytes)
-            .map_err(io::Error::other)?;
+            .map_err(io::reserve_error)?;
         self.ends
             .try_reserve_exact(writes.count())
-            .map_err(io::Error::other)?;
+            .map_err(io::reserve_error)?;
         stats.packets += packets as u64;
         let consumed = sink.write(writes, stats)?;
         self.keep(writes, consumed, wire_bytes)

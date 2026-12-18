@@ -38,23 +38,44 @@ pub use fastun_wire::{
     checksum,
 };
 
-#[cfg(any(feature = "std", all(feature = "alloc", any(target_os = "linux", target_os = "android"))))]
+#[cfg(any(
+    feature = "std",
+    all(feature = "alloc", any(target_os = "linux", target_os = "android"))
+))]
 #[cfg_attr(not(unix), allow(dead_code))]
 mod block;
-#[cfg(any(feature = "std", all(feature = "alloc", any(target_os = "linux", target_os = "android"))))]
+#[cfg(any(
+    feature = "std",
+    all(feature = "alloc", any(target_os = "linux", target_os = "android"))
+))]
 mod device;
-#[cfg(any(feature = "std", all(feature = "alloc", any(target_os = "linux", target_os = "android"))))]
+#[cfg(any(
+    feature = "std",
+    all(feature = "alloc", any(target_os = "linux", target_os = "android"))
+))]
 mod io;
-#[cfg(any(feature = "std", all(feature = "alloc", any(target_os = "linux", target_os = "android"))))]
+#[cfg(any(
+    feature = "std",
+    all(feature = "alloc", any(target_os = "linux", target_os = "android"))
+))]
 mod layer;
-#[cfg(any(feature = "std", all(feature = "alloc", any(target_os = "linux", target_os = "android"))))]
+#[cfg(any(
+    feature = "std",
+    all(feature = "alloc", any(target_os = "linux", target_os = "android"))
+))]
 pub mod os;
 #[cfg(feature = "futures")]
 mod stream;
-#[cfg(any(feature = "std", all(feature = "alloc", any(target_os = "linux", target_os = "android"))))]
+#[cfg(any(
+    feature = "std",
+    all(feature = "alloc", any(target_os = "linux", target_os = "android"))
+))]
 mod sys;
 
-#[cfg(any(feature = "std", all(feature = "alloc", any(target_os = "linux", target_os = "android"))))]
+#[cfg(any(
+    feature = "std",
+    all(feature = "alloc", any(target_os = "linux", target_os = "android"))
+))]
 mod exports {
     pub use super::device::{Builder, Device, Offload, Tun};
     pub use super::io::{
@@ -69,18 +90,21 @@ mod exports {
     #[cfg(windows)]
     pub use super::device::WintunLevel;
 
-#[cfg(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "macos",
-    target_os = "freebsd",
-    target_os = "netbsd",
-    target_os = "openbsd",
-    windows
-))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        windows
+    ))]
     pub use super::{device::Tap, layer::Ethernet};
 }
-#[cfg(any(feature = "std", all(feature = "alloc", any(target_os = "linux", target_os = "android"))))]
+#[cfg(any(
+    feature = "std",
+    all(feature = "alloc", any(target_os = "linux", target_os = "android"))
+))]
 pub use exports::*;
 #[cfg(feature = "futures")]
 pub use stream::{PacketSink, PacketStream};

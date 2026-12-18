@@ -1,7 +1,6 @@
 //! Synchronous Unix syscalls for Linux and Android queues.
 
-use std::io::Result;
-use std::os::fd::RawFd;
+use crate::os::{Result, fd::RawFd};
 
 use fastun_wire::Writes as List;
 
@@ -15,8 +14,8 @@ pub(super) struct Mode;
 pub(super) fn choose(options: &Options) -> Result<Mode> {
     #[cfg(target_os = "linux")]
     if options.uring == crate::device::Uring::Required {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
+        return Err(crate::os::Error::new(
+            crate::os::ErrorKind::Unsupported,
             "io_uring requires the uring feature on 64-bit Linux",
         ));
     }

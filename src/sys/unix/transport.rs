@@ -2,11 +2,10 @@
 //! block of memory each, and written with gathered pieces. A system brings only the calls that
 //! move more than one frame at a time, where it has any; the rest is the same everywhere.
 
-use std::io::{self, ErrorKind};
-use std::os::fd::RawFd;
-use std::sync::Arc;
-use std::task::{Context, Poll};
-use std::time::Instant;
+use crate::os::{self as io, ErrorKind, Instant, fd::RawFd};
+use alloc::{sync::Arc, vec::Vec};
+#[cfg(feature = "std")]
+use core::task::{Context, Poll};
 
 use fastun_wire::{Takes, Writes};
 
@@ -34,8 +33,8 @@ impl Slots {
         let (pool, initial) = Pool::new(SLOT, count.min(INITIAL_SLOTS))?;
         let mut blocks = Vec::new();
         let mut lent = Vec::new();
-        blocks.try_reserve_exact(count).map_err(io::Error::other)?;
-        lent.try_reserve_exact(count).map_err(io::Error::other)?;
+        blocks.try_reserve_exact(count).map_err(io::reserve_error)?;
+        lent.try_reserve_exact(count).map_err(io::reserve_error)?;
         blocks.extend(initial.into_iter().map(Some));
         blocks.resize_with(count, || None);
         lent.resize(count, false);
@@ -43,7 +42,7 @@ impl Slots {
     }
 
     /// The room of slot `index`, for the device to fill.
-    pub fn room(&mut self, index: usize) -> &mut [u8] {
+    pub fn room(&mut self, index: usize) -> io::Result<&mut [u8]> {
         let slot = &mut self.blocks[index];
         if self.lent[index] {
             if slot.as_mut().and_then(Arc::get_mut).is_none() {
@@ -51,10 +50,13 @@ impl Slots {
             }
             self.lent[index] = false;
         }
-        let block = slot.get_or_insert_with(|| self.pool.block());
+        let block = match slot {
+            Some(block) => block,
+            None => slot.insert(self.pool.block()?),
+        };
         // SAFETY: no frame was lent from the block since it was found to be held alone, so
         // nothing else refers to its memory.
-        unsafe { std::slice::from_raw_parts_mut(block.start().as_ptr(), block.len()) }
+        Ok(unsafe { core::slice::from_raw_parts_mut(block.start().as_ptr(), block.len()) })
     }
 
     /// The first `len` bytes of slot `index`, which the device filled since the slot's room was
@@ -69,8 +71,9 @@ impl Slots {
             .as_ref()
             .expect("the slot was prepared for reading");
         // SAFETY: as in `room`; the bytes are lent until the slot's room is asked for again.
-        let bytes =
-            unsafe { std::slice::from_raw_parts_mut(block.start().as_ptr(), len.min(block.len())) };
+        let bytes = unsafe {
+            core::slice::from_raw_parts_mut(block.start().as_ptr(), len.min(block.len()))
+        };
         Found {
             bytes,
             block: Some(block),
@@ -160,6 +163,7 @@ impl<T: Facts, R: Read> Source<T, R> {
 }
 
 impl<T: Facts, R: Read> Wait for Source<T, R> {
+    #[cfg(feature = "std")]
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.port.poll_ready(cx)
     }
@@ -209,6 +213,7 @@ impl<T: Facts, W: Write> Sink<T, W> {
 }
 
 impl<T: Facts, W: Write> Wait for Sink<T, W> {
+    #[cfg(feature = "std")]
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.port.poll_ready(cx)
     }
@@ -268,7 +273,10 @@ pub(crate) fn read_each(
 ) -> (Filled, usize) {
     let (mut slot, mut bytes) = (first, 0);
     while slot < frames && bytes < BATCH_BYTES {
-        let room = slots.room(slot);
+        let room = match slots.room(slot) {
+            Ok(room) => room,
+            Err(error) => return (Filled::failed(error), slot - first),
+        };
         // SAFETY: `room` is writable for its whole length.
         let read = unsafe { libc::read(fd, room.as_mut_ptr().cast(), room.len()) };
         stats.calls += 1;
@@ -447,6 +455,49 @@ pub(crate) fn gone(code: i32) -> bool {
 mod tests {
     use super::*;
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_failed_replacement_preserves_both_read_and_unread_packets() {
+        use std::os::{fd::AsRawFd, unix::net::UnixDatagram};
+
+        let (sender, receiver) = UnixDatagram::pair().unwrap();
+        receiver.set_nonblocking(true).unwrap();
+        sender.send(b"first").unwrap();
+        sender.send(b"second").unwrap();
+        let mut slots = Slots::new(2).unwrap();
+        // Force a failed reservation for the second slot without exhausting system memory.
+        slots.blocks[1] = None;
+        let pool = core::mem::replace(&mut slots.pool, Pool::new(usize::MAX, 0).unwrap().0);
+        let mut stats = ReaderStats::default();
+        let mut packets = Vec::new();
+        let (filled, read) = read_each(
+            receiver.as_raw_fd(),
+            &mut slots,
+            0,
+            2,
+            &mut stats,
+            |frame| {
+                packets.push(frame.bytes.to_vec());
+            },
+        );
+        assert_eq!(read, 1);
+        assert_eq!(filled.error.unwrap().kind(), ErrorKind::OutOfMemory);
+        slots.pool = pool;
+        let (filled, read) = read_each(
+            receiver.as_raw_fd(),
+            &mut slots,
+            1,
+            2,
+            &mut stats,
+            |frame| {
+                packets.push(frame.bytes.to_vec());
+            },
+        );
+        assert_eq!(read, 1);
+        assert!(filled.error.is_none());
+        assert_eq!(packets, [b"first".as_slice(), b"second".as_slice()]);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_short_write_is_never_counted_or_retried_as_a_frame() {
@@ -475,7 +526,7 @@ mod tests {
             udp_max_segments: 0,
             max_frame: usize::MAX,
         };
-        let body = vec![0; capacity as usize];
+        let body = alloc::vec![0; capacity as usize];
         let pieces = [&b"x"[..], &body];
         let list = takes.vectored(BatchLimits::default(), &pieces).unwrap();
         let mut stats = WriterStats::default();
@@ -489,31 +540,31 @@ mod tests {
     #[test]
     fn a_slot_whose_frame_was_taken_gets_another_block() {
         let mut slots = Slots::new(2).unwrap();
-        let first = slots.room(0).as_mut_ptr();
-        slots.room(0)[..3].copy_from_slice(b"abc");
+        let first = slots.room(0).unwrap().as_mut_ptr();
+        slots.room(0).unwrap()[..3].copy_from_slice(b"abc");
         let found = slots.filled(0, 3);
         assert_eq!(found.bytes, b"abc");
         let taken = found
             .block
             .expect("a slot's frame lies in a block of its own")
             .clone();
-        let second = slots.room(0).as_mut_ptr();
+        let second = slots.room(0).unwrap().as_mut_ptr();
         assert_ne!(second, first);
-        slots.room(0).fill(0xff);
+        slots.room(0).unwrap().fill(0xff);
         // SAFETY: the block is the taken frame's alone.
         assert_eq!(
             unsafe { std::slice::from_raw_parts(taken.start().as_ptr(), 3) },
             b"abc"
         );
         assert!(slots.filled(0, 1).block.is_some());
-        assert_eq!(slots.room(0).as_mut_ptr(), second);
+        assert_eq!(slots.room(0).unwrap().as_mut_ptr(), second);
         drop(taken);
         let other = slots
             .filled(1, 1)
             .block
             .expect("a block of its own")
             .clone();
-        assert_eq!(slots.room(1).as_mut_ptr(), first);
+        assert_eq!(slots.room(1).unwrap().as_mut_ptr(), first);
         drop(other);
     }
 
@@ -521,7 +572,7 @@ mod tests {
     #[should_panic(expected = "a slot is filled once")]
     fn a_slot_is_not_lent_twice() {
         let mut slots = Slots::new(1).unwrap();
-        slots.room(0);
+        slots.room(0).unwrap();
         slots.filled(0, 1);
         slots.filled(0, 1);
     }

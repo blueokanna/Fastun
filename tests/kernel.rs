@@ -12,9 +12,9 @@ mod common;
 use std::net::IpAddr;
 use std::time::Duration;
 
-use common::Build;
+use common::{Build, in_pieces};
 use fastun::checksum::Sum;
-use fastun::{Checksum, Frame, Gso, GsoKind, Packet, Reader, Tun, Writer};
+use fastun::{Checksum, Frame, Gso, GsoKind, Packet, Pieces, Reader, Tun, Writer};
 use ipnet::IpNet;
 
 fn net(text: &str) -> IpNet {
@@ -231,18 +231,28 @@ async fn the_kernel_cuts_joined_runs_back_into_the_packets() {
                 .iter()
                 .map(|p| Packet::new(p).with_checksum(Checksum::Valid))
                 .collect();
-            let before = writer.stats();
-            send(&mut writer, &views).await;
-            let writes = writer.stats().writes - before.writes;
-            if tcp || a.offload().udp {
+            let parts: Vec<_> = packets.iter().map(|p| in_pieces(p, 0)).collect();
+            let pieces: Vec<_> = parts
+                .iter()
+                .map(|(head, body)| Pieces::new(head, body).with_checksum(Checksum::Valid))
+                .collect();
+            let expected: Vec<_> = packets.iter().cloned().map(forwarded).collect();
+            for scattered in [false, true] {
+                let before = writer.stats();
+                if scattered {
+                    writer.send_pieces(&pieces).await.unwrap();
+                } else {
+                    send(&mut writer, &views).await;
+                }
+                let writes = writer.stats().writes - before.writes;
+                let expected_writes = if tcp || a.offload().udp { 1 } else { 40 };
                 assert_eq!(
-                    writes, 1,
-                    "{src} tcp {tcp}: forty packets of one flow go as one write"
+                    writes, expected_writes,
+                    "{src} tcp {tcp} scattered {scattered}"
                 );
+                let got = read(&mut reader, port, packets.len()).await;
+                assert_eq!(got, expected, "{src} tcp {tcp} scattered {scattered}");
             }
-            let got = read(&mut reader, port, packets.len()).await;
-            let expected: Vec<Vec<u8>> = packets.into_iter().map(forwarded).collect();
-            assert_eq!(got, expected, "{src} tcp {tcp}");
         }
     }
     assert_eq!(writer.stats().dropped, 0);

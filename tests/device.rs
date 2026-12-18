@@ -286,7 +286,7 @@ async fn through_reflector(offload: bool, mode: Mode, v6: bool, queues: usize, o
     transfer(nat, 16 << 20, queues * 2).await;
     stop(tasks).await;
     let again = retransmitted() - before;
-    let (segments, packets, writes) = counters.get();
+    let (segments, _, _) = counters.get();
     println!(
         "offload {offload} {mode:?} v6 {v6} queues {queues}: {}",
         counters.summary(&device.name().unwrap(), again)
@@ -302,7 +302,7 @@ async fn through_reflector(offload: bool, mode: Mode, v6: bool, queues: usize, o
             assert!(segments > 0, "the kernel hands over segments");
         }
         if matches!(mode, Mode::Split | Mode::Packets | Mode::Pieces) {
-            assert_joined(packets, writes, again);
+            assert_joined(&counters);
         }
     } else {
         assert_eq!(segments, 0);

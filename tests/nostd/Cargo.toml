@@ -1,0 +1,19 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "fastun-nostd-test"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+
+[dependencies]
+fastun = { path = "../..", default-features = false, features = ["alloc"] }
+libc = { version = "0.2.191", default-features = false }

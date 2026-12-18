@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 298" role="img" aria-labelledby="title desc">
   <title id="title">fastun feature boundaries</title>
-  <desc id="desc">The packet core includes a fixed-capacity transmit planner. The alloc feature adds growable storage for that planner. Host devices and queue I/O require std.</desc>
+  <desc id="desc">The packet core uses fixed storage. The alloc feature adds growable buffers and synchronous devices on Linux and Android. The std feature enables the other backends and async APIs.</desc>
   <style>
     .label { fill: #9bb5c8; font: 600 16px ui-monospace, Consolas, monospace }
     .title { fill: #f1f8fc; font: 700 26px system-ui, sans-serif }
@@ -23,18 +23,18 @@
   </g>
   <g class="title">
     <text x="48" y="149">Packet core</text>
-    <text x="359" y="149">Growable storage</text>
-    <text x="670" y="149">Host device I/O</text>
+    <text x="359" y="149">Buffers and I/O</text>
+    <text x="670" y="149">Host backends</text>
   </g>
   <g class="body">
     <text x="48" y="192">Framing and checksums</text>
     <text x="48" y="216">Segmentation and coalescing</text>
     <text x="48" y="240">Fixed storage · PlanStorage</text>
     <text x="359" y="192">Reusable buffers · Plan</text>
-    <text x="359" y="216">Same planner and limits</text>
-    <text x="359" y="240">Gather writes into a Vec</text>
-    <text x="670" y="192">TUN and TAP queues</text>
-    <text x="670" y="216">Interface configuration</text>
-    <text x="670" y="240">Readiness and backpressure</text>
+    <text x="359" y="216">Linux and Android TUN/TAP</text>
+    <text x="359" y="240">Blocking and nonblocking I/O</text>
+    <text x="670" y="192">All supported systems</text>
+    <text x="670" y="216">Standard I/O types</text>
+    <text x="670" y="240">Async and polling APIs</text>
   </g>
 </svg>

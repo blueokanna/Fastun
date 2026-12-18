@@ -3,14 +3,16 @@
 
 pub mod transport;
 
-use std::io::{self, ErrorKind};
+use crate::os::fd::{OwnedFd, RawFd};
+use crate::os::{self as io, ErrorKind, Instant, Mutex, lock};
+use alloc::{ffi::CString, format, string::String, sync::Arc, vec::Vec};
+use core::sync::atomic::{AtomicBool, Ordering};
 #[cfg(any(feature = "tokio", feature = "async-io"))]
 use std::os::fd::{AsFd, BorrowedFd};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+#[cfg(feature = "std")]
+use std::os::fd::{AsRawFd, FromRawFd};
+#[cfg(feature = "std")]
 use std::task::{Context, Poll};
-use std::time::Instant;
 
 /// A descriptor number for a reactor, which watches the descriptor but does not own it: the
 /// queue does, and drops the reactor first.
@@ -34,6 +36,7 @@ impl AsFd for Watched {
 
 /// The reactor that wakes a queue's reader and writer: Tokio's inside a Tokio runtime,
 /// async-io's elsewhere.
+#[cfg(feature = "std")]
 pub(crate) enum Reactor {
     #[cfg(feature = "tokio")]
     Tokio(tokio::io::unix::AsyncFd<Watched>),
@@ -42,6 +45,7 @@ pub(crate) enum Reactor {
 }
 
 /// What a reactor watches a descriptor for.
+#[cfg(feature = "std")]
 #[derive(Clone, Copy)]
 enum Watches {
     /// Readability: the descriptor never reports writability.
@@ -53,6 +57,7 @@ enum Watches {
     Write,
 }
 
+#[cfg(feature = "std")]
 impl Reactor {
     /// Watches `fd` for what `watches` says.
     fn new(fd: RawFd, watches: Watches) -> io::Result<Reactor> {
@@ -139,17 +144,21 @@ impl Reactor {
 /// A queue's descriptor, and the reactor that watches it once a reader or writer first waits
 /// asynchronously.
 pub(crate) struct Queue {
+    #[cfg(feature = "std")]
     reactor: Mutex<Option<Arc<Reactor>>>,
     fd: OwnedFd,
     /// What the reactor watches the descriptor for.
+    #[cfg(feature = "std")]
     watches: Watches,
 }
 
 impl Queue {
     pub fn new(fd: OwnedFd) -> Queue {
         Queue {
+            #[cfg(feature = "std")]
             reactor: Mutex::new(None),
             fd,
+            #[cfg(feature = "std")]
             watches: Watches::Both,
         }
     }
@@ -169,6 +178,7 @@ impl Queue {
     /// time as another has its own descriptor and its own reactor, which watches for
     /// writability alone: frames that arrive do not wake it.
     pub fn for_writer(&self) -> io::Result<Queue> {
+        #[cfg(feature = "std")]
         let watches = match self.watches {
             // Such a queue's writers never wait.
             #[cfg(target_os = "macos")]
@@ -176,8 +186,10 @@ impl Queue {
             Watches::Both | Watches::Write => Watches::Write,
         };
         Ok(Queue {
+            #[cfg(feature = "std")]
             reactor: Mutex::new(None),
             fd: self.fd.try_clone()?,
+            #[cfg(feature = "std")]
             watches,
         })
     }
@@ -188,11 +200,13 @@ impl Queue {
 
     /// The descriptor, after the reactor let go of it.
     pub fn into_fd(self) -> OwnedFd {
+        #[cfg(feature = "std")]
         drop(self.reactor);
         self.fd
     }
 
     /// The reactor, set up on the first call.
+    #[cfg(feature = "std")]
     pub fn reactor(&self) -> io::Result<Arc<Reactor>> {
         let mut slot = self.reactor.lock().expect("queue reactor");
         if let Some(reactor) = &*slot {
@@ -213,6 +227,7 @@ pub(crate) struct Port {
     #[cfg(all(feature = "tokio", any(target_os = "linux", target_os = "android")))]
     gone: Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send>>>,
     /// The queue's reactor, looked up when the end first waits asynchronously.
+    #[cfg(feature = "std")]
     reactor: Option<Arc<Reactor>>,
     /// The writing end.
     write: bool,
@@ -228,6 +243,7 @@ impl Port {
         Port {
             #[cfg(all(feature = "tokio", any(target_os = "linux", target_os = "android")))]
             gone: None,
+            #[cfg(feature = "std")]
             reactor: None,
             write,
             #[cfg(all(feature = "tokio", any(target_os = "linux", target_os = "android")))]
@@ -246,6 +262,7 @@ impl Port {
     }
 
     /// [`crate::io::Wait::poll_ready`] for this end.
+    #[cfg(feature = "std")]
     pub fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if self.reactor.is_none() {
             let reactor = self.queue.reactor()?;
@@ -340,7 +357,7 @@ impl Signal {
 
     /// Makes the descriptor readable, then sets the flag.
     pub fn trigger(&self) -> io::Result<()> {
-        let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
+        let _changing = lock(&self.changing);
         if self.set.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -357,7 +374,7 @@ impl Signal {
 
     /// Empties the descriptor, then clears the flag.
     pub fn reset(&self) -> io::Result<()> {
-        let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
+        let _changing = lock(&self.changing);
         if !self.set.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -425,7 +442,10 @@ pub(crate) fn wait(
         let timeout = match deadline {
             None => -1,
             Some(deadline) => {
-                let left = deadline.saturating_duration_since(Instant::now());
+                #[cfg(feature = "std")]
+                let left = deadline.saturating_duration_since(io::now()?);
+                #[cfg(not(feature = "std"))]
+                let left = deadline.saturating_sub(io::now()?);
                 if left.is_zero() {
                     return Err(io::Error::new(ErrorKind::TimedOut, "the wait timed out"));
                 }
@@ -479,7 +499,7 @@ pub(crate) fn set_cloexec(fd: RawFd) -> io::Result<()> {
 
 /// The index of the interface called `name`.
 pub(crate) fn index_of(name: &str) -> io::Result<u32> {
-    let name = std::ffi::CString::new(name)
+    let name = CString::new(name)
         .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "the name has a NUL byte"))?;
     // SAFETY: `name` is a NUL-terminated string that lives through the call.
     match unsafe { libc::if_nametoindex(name.as_ptr()) } {
@@ -540,12 +560,13 @@ pub(crate) fn control_socket(family: libc::c_int) -> io::Result<OwnedFd> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::fd::AsRawFd;
 
     #[test]
     fn a_wait_ends_on_the_interrupt_or_the_deadline() {
         let (read, _write) = std::os::unix::net::UnixStream::pair().unwrap();
         let signal = Signal::new().unwrap();
-        let soon = Some(Instant::now() + std::time::Duration::from_millis(20));
+        let soon = Some(io::now().unwrap() + core::time::Duration::from_millis(20));
         let error = wait(read.as_raw_fd(), libc::POLLIN, Some(&signal), soon).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::TimedOut);
         signal.trigger().unwrap();
@@ -629,7 +650,7 @@ mod tests {
                 }
             });
             signal.reset().unwrap();
-            let soon = Some(Instant::now() + std::time::Duration::from_millis(1));
+            let soon = Some(io::now().unwrap() + core::time::Duration::from_millis(1));
             let error = wait(read.as_raw_fd(), libc::POLLIN, Some(&signal), soon).unwrap_err();
             assert_eq!(
                 error.kind(),

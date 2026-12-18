@@ -4,22 +4,39 @@
 
 `fastun` 通过 TUN 队列收发 IP 报文，通过 TAP 队列收发以太网帧。应用可以批量借用接收帧，保留卸载元数据直接转发，也可以逐包读取，由库完成分段和校验和计算。
 
-报文处理由 `fastun-wire` 实现。即使目标环境没有标准库和堆分配器，也能使用与设备层相同的帧编解码、校验和及发送规划逻辑。
+Linux 和 Android 支持在 `no_std + alloc` 下使用同步设备 I/O。报文层 `fastun-wire` 还可在没有堆分配器的环境中运行，与设备层共用帧编解码、校验和及发送规划逻辑。
 
 ## 选择构建配置
 
 | `fastun` 的 Cargo 配置 | 可用功能 |
 | --- | --- |
 | `default-features = false` | 通过 `fastun::wire` 使用帧编解码、校验和、原地分段、报文合并和固定容量发送规划 |
-| `default-features = false, features = ["alloc"]` | 增加可复用、按需扩容的 `wire::Plan` 和 `wire::gather`。最终程序需提供分配器。 |
-| 默认 `std` | 增加接口配置、设备队列、阻塞调用和非阻塞的 `try_*` 调用 |
+| `default-features = false, features = ["alloc"]` | 增加 `wire::Plan` 和 `wire::gather`。在 Linux 和 Android 上还可配置接口、管理队列并调用 `blocking_*` 和 `try_*` 方法。 |
+| 默认 `std` | 启用各受支持平台的设备后端、标准 I/O 类型以及 `async` 和 `poll_*` 接口 |
 | `tokio` 或 `async-io` | 在 Unix 上接收 I/O 就绪通知。Tokio 运行时需启用 I/O 驱动。Windows 使用系统事件。 |
 | `uring` | 在 64 位 Linux 6.4 及以上版本使用注册缓冲区，取决于内核能力和进程资源限额 |
 | `bytes` 或 `futures` | `bytes` 支持将 `OwnedFrame` 转为 `Bytes`。`futures` 同时启用 `bytes`，并提供 `PacketStream` 和 `PacketSink`。 |
 
-直接依赖 `fastun-wire` 时，默认启用 `alloc`。仅需固定存储时可关闭默认特性。两种报文层配置均无第三方运行时依赖。设备层默认使用 `ipnet` 表示网络前缀，以 `libc` 或 `windows-sys` 调用系统接口。Linux 和 Android 通过 `NETLINK_ROUTE` 直接配置网络接口。
+直接依赖 `fastun-wire` 时，默认启用 `alloc`。仅需固定存储时可关闭默认特性。`fastun-wire` 的两种配置均无第三方运行时依赖。设备层使用 `ipnet` 表示网络前缀，以 `libc` 或 `windows-sys` 调用系统接口。
 
 ![报文处理、存储方式与设备 I/O 的关系](assets/architecture.svg)
+
+### 在 Linux 和 Android 上使用 `no_std`
+
+```toml
+[dependencies]
+fastun = { version = "0.1", default-features = false, features = ["alloc"] }
+```
+
+两种构建共用 TUN 驱动、`NETLINK_ROUTE` 配置和队列实现。可从 `fastun::os` 导入 `ErrorKind`、`IoSlice` 和 `IoSliceMut`，从 `fastun::os::fd` 导入 `OwnedFd`。启用 `std` 时，这些路径导出标准库类型。关闭 `std` 时，阻塞调用通过 `poll` 等待就绪，用单调时钟计算超时，用 `eventfd` 唤醒等待线程。异步运行时适配和 `io_uring` 需要 `std`。
+
+独立的 `no_std` 应用需提供全局分配器和 panic 处理函数，并链接支持 POSIX 线程的系统 C 库。Fastun 本身可用稳定版 Rust 构建。部分工具链预编译的 `core` 和 `alloc` 即使在应用设置 `panic = "abort"` 后仍引用 `rust_eh_personality` 等展开符号。[独立设备测试](tests/nostd/src/main.rs) 按应用的 panic 策略重编这两个库。在使用 GNU 工具链的 x86-64 Linux 上，可用以下命令构建。
+
+```sh
+rustup toolchain install nightly-2026-11-08 --profile minimal --component rust-src
+cargo +nightly-2026-11-08 build --locked --manifest-path tests/nostd/Cargo.toml \
+  -Zbuild-std=core,alloc --target x86_64-unknown-linux-gnu --release
+```
 
 ## 无堆分配的发送规划
 
@@ -31,7 +48,7 @@
 
 ## 设备队列
 
-`Tun::builder().build()` 和 `Tap::builder().build()` 返回设备及其队列。调用 `Queue::split()` 可获得独立的 `Reader` 和 `Writer`。接收批次默认最多容纳 64 帧，可通过 `split_with_capacity` 调整。
+`Tun::builder().build()` 和 `Tap::builder().build()` 返回设备及其队列。调用 `Queue::split()` 可获得独立的 `Reader` 和 `Writer`。接收批次默认最多容纳 64 帧，可通过 `split_with_capacity` 调整。下表使用异步方法名。同步收发可调用对应的 `blocking_*` 或 `try_*` 方法，如 `blocking_recv_packet` 和 `try_send_vectored`。
 
 | 操作 | 行为 |
 | --- | --- |
@@ -69,7 +86,9 @@
 
 创建和配置接口通常需要网络管理权限。Windows 下可通过 `Builder::wintun` 指定与进程架构匹配、来源可信的 `wintun.dll`，也可将其放在可执行文件旁。TAP 需要 TAP-Windows6 驱动。
 
-支持接管描述符的 Unix 后端通过 `Device::from_fd` 获取 `OwnedFd` 的所有权。Android 应用先用 `VpnService.Builder` 配置地址、路由和 MTU，再将描述符交给 `Tun::from_fd`。在 Linux 和 Android 上，使用接口索引的操作要求调用线程位于设备原有的网络命名空间，库通过 `/proc/thread-self/ns/net` 验证。无法验证时，已接管的队列仍可收发报文。
+支持接管描述符的 Unix 后端通过 `Device::from_fd` 获取 `OwnedFd` 的所有权，并设置非阻塞和 `FD_CLOEXEC` 标志。在 Linux 和 Android 上，配置接口要求调用线程位于设备原有的网络命名空间，库通过 `/proc/thread-self/ns/net` 验证。若无法核实接管的描述符对应的接口，`index()` 返回零，依赖接口索引的操作返回 `Unsupported`，队列仍可收发报文。
+
+Android 应用先调用 `VpnService.prepare` 请求用户授权，再用 `VpnService.Builder` 配置地址、路由和 MTU。`establish()` 成功后，调用 `ParcelFileDescriptor.detachFd()` 移交描述符。对返回的编号**只调用一次** `OwnedFd::from_raw_fd`，再将其传给 `Tun::from_fd`。接管失败或最后一个持有者释放时，Rust 会关闭描述符。普通 VPN 应用可获得一个 IP 队列。使用 TAP、增加队列或直接配置系统接口需要额外权限。
 
 Linux 下，若固定缓冲区 I/O 不可用，`Uring::Auto` 可回退到直接系统调用。`Uring::Required` 会报告初始化和注册错误。提交结果无法确定时，库会停用当前环并返回错误。两种模式处理小批次时均可能直接调用系统接口。
 
@@ -80,6 +99,7 @@ Linux 下，若固定缓冲区 I/O 不可用，`Uring::Auto` 可回退到直接�
 ```sh
 cargo test --locked --workspace --all-features
 cargo test --locked -p fastun-wire --no-default-features
+cargo check --locked -p fastun --no-default-features --features alloc
 cargo check --locked -p fastun --no-default-features --target thumbv6m-none-eabi
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo check --locked --manifest-path fuzz/Cargo.toml
@@ -88,13 +108,16 @@ cargo check --locked --manifest-path fuzz/Cargo.toml
 默认忽略的集成测试会创建接口并修改路由，应在具备相应权限的专用主机或虚拟机内串行运行。在 Linux 上需安装 `iproute2`，并为内核对照测试开启 IPv4 和 IPv6 转发。
 
 ```sh
-cargo test --locked -p fastun --all-features --test device --test tap --test kernel -- --ignored --test-threads=1
+cargo test --locked -p fastun --no-default-features --features alloc --test native -- --ignored --test-threads=1
+cargo test --locked -p fastun --all-features --test native --test device --test tap --test kernel -- --ignored --test-threads=1
 ```
 
-在 Windows 上，将 `FASTUN_WINTUN` 设为 DLL 的绝对路径，选择 `--test windows`。各平台的驱动版本、构建检查与测试命令见 [CI 配置](.github/workflows/ci.yml)。Android VPN 收发测试需要在设备或模拟器上运行应用。
+[Android 测试应用](tests/nostd/android/Main.java) 将 `VpnService` 描述符交给 [Rust 动态库](tests/nostd/src/vpn.rs)，校验 IPv4 和 IPv6 的 UDP 回包，并确认释放描述符后 VPN 已关闭。[模拟器脚本](.github/scripts/android.sh) 在 SELinux 强制模式下以普通应用身份运行该测试。Android 15 的 x86-64 镜像通过系统的原生桥转译 ARM64 动态库。特权 TUN 和 TAP 测试在独立网络命名空间中运行，覆盖静态链接 Bionic 的 32 位程序。
+
+在 Windows 上，将 `FASTUN_WINTUN` 设为 DLL 的绝对路径，选择 `--test windows`。各平台的驱动版本、构建检查与测试命令见 [CI 配置](.github/workflows/ci.yml)。
 
 使用 `cargo build --release -p fastun-bench` 构建测量工具。启动 `fastun-reflect pass` 或 `fastun-reflect split`，运行 `fastun-load serve 10.80.0.1`，再向 `10.80.0.2` 发起 `up`、`down`、`udp` 或 `echo` 测试。记录内核版本、CPU、MTU、队列数、报文大小及协商后的卸载能力，便于复测。
 
 ## 许可证
 
-Fastun 所有的许可证采用的是 [Apache License 2.0](LICENSE)。
+Fastun 采用 [Apache License 2.0](LICENSE)。

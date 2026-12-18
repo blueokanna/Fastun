@@ -13,7 +13,7 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use fastun::checksum::{Sum, pseudo_v4, pseudo_v6};
@@ -33,6 +33,8 @@ pub struct Counters {
     pub writes: AtomicU64,
     /// Writes the system refused, whose packets were lost.
     pub refused: AtomicU64,
+    /// Writes needed to reconstruct the input frames, including forced batch boundaries.
+    write_limit: AtomicU64,
 }
 
 impl Counters {
@@ -49,8 +51,14 @@ impl Counters {
     pub fn summary(&self, name: &str, again: u64) -> String {
         let (segments, packets, writes) = self.get();
         let refused = self.refused.load(Ordering::Relaxed);
+        let limit = self.write_limit.load(Ordering::Relaxed);
+        let bound = if limit == 0 {
+            String::new()
+        } else {
+            format!(" (bound {limit})")
+        };
         format!(
-            "{segments} segments read, {packets} packets in {writes} writes, {refused} refused{}",
+            "{segments} segments read, {packets} packets in {writes} writes{bound}, {refused} refused{}",
             lost(name, again)
         )
     }
@@ -105,17 +113,15 @@ fn lost(name: &str, again: u64) -> String {
     )
 }
 
-/// Checks that packets cut from segments were joined again: without joining every packet is a
-/// write of its own. How many packets go into a write depends on how many come together. A
-/// bare acknowledgement is joined with nothing. And once TCP has sent a segment again, as it
-/// does when a machine that stalls keeps its packets too long, it goes on in small segments,
-/// of which a packet or two come at a time: with `again` such segments the writes only have to
-/// be fewer than the packets, and without any each has to carry more than two.
-pub fn assert_joined(packets: u64, writes: u64, again: u64) {
-    let least = if again == 0 { writes * 2 } else { writes };
+/// A two-packet GSO frame followed by a pure ACK needs two writes, even with perfect
+/// coalescing. Compare with the frames actually delivered by the kernel.
+pub fn assert_joined(counters: &Counters) {
+    let (_, packets, writes) = counters.get();
+    assert_eq!(counters.refused.load(Ordering::Relaxed), 0);
+    let limit = counters.write_limit.load(Ordering::Relaxed);
     assert!(
-        packets > least,
-        "cut packets are joined again: {packets} packets in {writes} writes, {again} segments sent again"
+        writes > 0 && writes <= limit && limit < packets,
+        "{packets} packets in {writes} writes, expected at most {limit} writes and some coalescing"
     );
 }
 
@@ -342,6 +348,7 @@ async fn reflect_packets<L: Layer>(
     let mut pool: Vec<Vec<u8>> = (0..64).map(|_| vec![0u8; 65_536]).collect();
     let mut lengths = Vec::new();
     loop {
+        let before_frames = reader.stats().frames;
         lengths.clear();
         lengths.push(reader.recv_packet(&mut pool[0]).await?);
         while lengths.len() < pool.len() {
@@ -367,7 +374,32 @@ async fn reflect_packets<L: Layer>(
             .collect();
         let before = writer.stats();
         writer.send(&packets).await?;
+        // Packet reads hide GSO boundaries. Count the original frames across batches:
+        // each full buffer pool can split one frame between two sends. FIN and CWR
+        // can also force a separate write for the last or first packet of a frame.
+        let frames = reader.stats().frames - before_frames;
+        let controls = packets
+            .iter()
+            .filter(|p| {
+                let ip = &p.data[nat.link..];
+                let (start, protocol) = transport(ip);
+                protocol == 6 && ip.get(start + 13).is_some_and(|flags| flags & 0x81 != 0)
+            })
+            .count();
+        counters.write_limit.fetch_add(
+            frames + u64::from(lengths.len() == pool.len()) + controls as u64,
+            Ordering::Relaxed,
+        );
         counters.wrote(before, writer.stats());
+    }
+}
+
+/// Transport header offset and protocol for the reflector's IPv4 and IPv6 packets.
+fn transport(packet: &[u8]) -> (usize, u8) {
+    if packet[0] >> 4 == 6 {
+        (40, packet[6])
+    } else {
+        (usize::from(packet[0] & 0x0f) * 4, packet[9])
     }
 }
 
@@ -375,11 +407,7 @@ async fn reflect_packets<L: Layer>(
 /// behind the IP header for any other protocol.
 fn headers(frame: &[u8], link: usize) -> usize {
     let packet = &frame[link..];
-    let (ip_len, protocol) = if packet[0] >> 4 == 6 {
-        (40, packet[6])
-    } else {
-        (usize::from(packet[0] & 0x0f) * 4, packet[9])
-    };
+    let (ip_len, protocol) = transport(packet);
     let transport = match protocol {
         6 => packet
             .get(ip_len + 12)
@@ -391,7 +419,7 @@ fn headers(frame: &[u8], link: usize) -> usize {
 }
 
 /// A packet as its headers and its payload in two stretches.
-fn in_pieces(packet: &[u8], link: usize) -> (&[u8], [&[u8]; 2]) {
+pub fn in_pieces(packet: &[u8], link: usize) -> (&[u8], [&[u8]; 2]) {
     let (head, payload) = packet.split_at(headers(packet, link));
     let (first, second) = payload.split_at(payload.len() / 2);
     (head, [first, second])
@@ -608,10 +636,24 @@ pub async fn reflect<L: Layer>(
             }
             Mode::Split | Mode::Pieces => {
                 let mut used = 0;
+                let mut rejoinable = 0;
                 for mut frame in batch.frames() {
                     if frame.gso().is_some() {
                         counters.segments.fetch_add(1, Ordering::Relaxed);
                     }
+                    // A plain TCP data frame with ACK and optional PSH can be put back
+                    // together. FIN, CWR and other control flags may require extra writes.
+                    let plain_tcp = match (frame.gso(), frame.checksum()) {
+                        (Some(gso), Checksum::Partial { start, offset: 16 }) => {
+                            gso.segment_size >= 8
+                                && matches!(
+                                    frame.data().get(usize::from(start) + 13),
+                                    Some(0x10 | 0x18)
+                                )
+                        }
+                        _ => false,
+                    };
+                    let first = used;
                     let mut segments = frame.segments();
                     while let Some(mut segment) = segments.next() {
                         let checksum = segment.checksum();
@@ -626,6 +668,9 @@ pub async fn reflect<L: Layer>(
                         buffer.extend_from_slice(segment.data());
                         *state = checksum;
                         used += 1;
+                    }
+                    if plain_tcp {
+                        rejoinable += (used - first).saturating_sub(1);
                     }
                 }
                 if mode == Mode::Pieces {
@@ -648,6 +693,9 @@ pub async fn reflect<L: Layer>(
                         .collect();
                     writer.send(&packets).await?;
                 }
+                counters
+                    .write_limit
+                    .fetch_add((used - rejoinable) as u64, Ordering::Relaxed);
             }
             Mode::Packets | Mode::Kept | Mode::Mixed => {
                 unreachable!("reflected by a function of its own")
@@ -809,27 +857,27 @@ const WRITERS: usize = 4;
 const EACH: u32 = 50;
 /// How many datagrams of a round are on their way at most: so few that no queue of the system
 /// and no buffer of the socket fills up, however slowly the socket is read.
-const ON_THE_WAY: u64 = 16;
+const ON_THE_WAY: usize = 16;
 
 /// What the writers of a round of [`several_writers`] and whoever reads its datagrams share.
-#[derive(Default)]
 struct Round {
-    /// Datagrams handed to writers.
-    sent: AtomicU64,
-    /// Datagrams read from the socket.
-    arrived: AtomicU64,
-    /// Nothing more is read: the writers stop.
-    over: AtomicBool,
+    space: tokio::sync::Semaphore,
 }
 
 impl Round {
-    /// Whether a writer has to hold its next two datagrams back for now.
-    fn is_full(&self) -> bool {
-        self.sent.load(Ordering::SeqCst) - self.arrived.load(Ordering::SeqCst) >= ON_THE_WAY
+    fn new() -> Self {
+        Self {
+            space: tokio::sync::Semaphore::new(ON_THE_WAY),
+        }
     }
 
-    fn is_over(&self) -> bool {
-        self.over.load(Ordering::SeqCst)
+    // Reserve a pair atomically. Only the receiver returns capacity, one datagram at a time.
+    async fn reserve_pair(&self) -> bool {
+        let Ok(permits) = self.space.acquire_many(2).await else {
+            return false;
+        };
+        permits.forget();
+        true
     }
 
     /// Reads the datagrams of round `number` until all of them have arrived, or none has for
@@ -845,14 +893,18 @@ impl Round {
                     arrived[usize::from(datagram[1])]
                         .push(u32::from_be_bytes(datagram[2..6].try_into().unwrap()));
                     count += 1;
-                    self.arrived.fetch_add(1, Ordering::SeqCst);
+                    self.space.add_permits(1);
                 }
                 // A probe that was still on its way.
                 Ok(_) => {}
-                Err(_) => break,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    eprintln!("round {number} stopped after {count} datagrams with {error}");
+                    break;
+                }
             }
         }
-        self.over.store(true, Ordering::SeqCst);
+        self.space.close();
         arrived
     }
 }
@@ -916,19 +968,16 @@ pub async fn several_writers<L: Layer>(
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
 
-    let round = Round::default();
+    let round = Round::new();
+    let runtime = tokio::runtime::Handle::current();
     let arrived = std::thread::scope(|scope| {
         for (index, writer) in writers.iter_mut().enumerate() {
-            let (wrap, round) = (&wrap, &round);
+            let (wrap, round, runtime) = (&wrap, &round, &runtime);
             scope.spawn(move || {
                 for first in (0..EACH).step_by(2) {
-                    while round.is_full() && !round.is_over() {
-                        std::thread::yield_now();
-                    }
-                    if round.is_over() {
+                    if !runtime.block_on(round.reserve_pair()) {
                         return;
                     }
-                    round.sent.fetch_add(2, Ordering::SeqCst);
                     let [one, two] = pair(wrap, 0, index, first);
                     writer
                         .blocking_send(&[
@@ -944,7 +993,7 @@ pub async fn several_writers<L: Layer>(
     arrived_in_order(&arrived, &writers);
 
     let wrap = Arc::new(wrap);
-    let round = Arc::new(Round::default());
+    let round = Arc::new(Round::new());
     let tasks: Vec<_> = writers
         .into_iter()
         .enumerate()
@@ -952,13 +1001,9 @@ pub async fn several_writers<L: Layer>(
             let (wrap, round) = (wrap.clone(), round.clone());
             tokio::spawn(async move {
                 for first in (0..EACH).step_by(2) {
-                    while round.is_full() && !round.is_over() {
-                        tokio::task::yield_now().await;
-                    }
-                    if round.is_over() {
+                    if !round.reserve_pair().await {
                         break;
                     }
-                    round.sent.fetch_add(2, Ordering::SeqCst);
                     let [one, two] = pair(&*wrap, 1, index, first);
                     writer
                         .send(&[

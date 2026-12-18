@@ -2,12 +2,14 @@
 
 mod codec;
 
-use std::io::{Error, ErrorKind, Result};
-use std::mem::{size_of, zeroed};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::ptr;
-use std::time::{Duration, Instant};
+use crate::os::{Error, ErrorKind, Instant, Result, fd::OwnedFd, now, reserve_error};
+use alloc::{format, vec::Vec};
+use core::mem::{size_of, zeroed};
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use core::ptr;
+use core::time::Duration;
+#[cfg(feature = "std")]
+use std::os::fd::{AsRawFd, FromRawFd};
 
 use crate::IpNet;
 use crate::device::Address;
@@ -54,16 +56,19 @@ impl Netlink {
                 size_of::<libc::sockaddr_nl>() as libc::socklen_t,
             ) as isize
         })?;
+        let mut buffer = Vec::new();
+        buffer.try_reserve_exact(64 * 1024).map_err(reserve_error)?;
+        buffer.resize(64 * 1024, 0);
         Ok(Self {
             socket,
             seq: 0,
-            buffer: vec![0; 64 * 1024],
+            buffer,
         })
     }
 
     fn send(&self, bytes: &[u8], deadline: Instant) -> Result<()> {
         let fd = self.socket.as_raw_fd();
-        while Instant::now() < deadline {
+        while now()? < deadline {
             // SAFETY: bytes is readable for the duration of the call.
             match retry(|| unsafe { libc::send(fd, bytes.as_ptr().cast(), bytes.len(), 0) }) {
                 Ok(sent) if sent == bytes.len() => return Ok(()),
@@ -79,7 +84,7 @@ impl Netlink {
 
     fn receive(&mut self, deadline: Instant) -> Result<&[u8]> {
         let fd = self.socket.as_raw_fd();
-        while Instant::now() < deadline {
+        while now()? < deadline {
             // SAFETY: zero initializes all fields of the output address.
             let mut peer: libc::sockaddr_nl = unsafe { zeroed() };
             let mut peer_len = 0;
@@ -149,14 +154,14 @@ impl Netlink {
     }
 
     fn apply(&mut self, request: Request) -> Result<()> {
-        self.query(request, Instant::now() + TIMEOUT, |_, _, _| Ok(()))
+        self.query(request, now()? + TIMEOUT, |_, _, _| Ok(()))
     }
 
     fn link(&mut self, index: u32) -> Result<Link> {
         let request = link_request(libc::RTM_GETLINK, index, 0, 0);
         self.query(
             request,
-            Instant::now() + TIMEOUT,
+            now()? + TIMEOUT,
             |result: &mut Option<Link>, kind, body| {
                 if kind == libc::RTM_NEWLINK {
                     *result = Some(Link::parse(index, body)?);
@@ -252,8 +257,8 @@ impl Netlink {
 
     // IPv6 address installation can complete before its local route becomes visible.
     fn await_delivery(&mut self, index: u32, address: Ipv6Addr) -> Result<()> {
-        let deadline = Instant::now() + TIMEOUT;
-        while Instant::now() < deadline {
+        let deadline = now()? + TIMEOUT;
+        while now()? < deadline {
             let mut header = [0; 12];
             header[0] = libc::AF_INET6 as u8;
             header[1] = 128;
@@ -277,7 +282,17 @@ impl Netlink {
                     ) => {}
                 Err(e) => return Err(e),
             }
-            std::thread::sleep(Duration::from_micros(200));
+            let pause = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 200_000,
+            };
+            // SAFETY: pause is initialized. After EINTR the next query checks the deadline.
+            if unsafe { libc::nanosleep(&pause, ptr::null_mut()) } != 0 {
+                let error = Error::last_os_error();
+                if error.kind() != ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
         }
         Err(Error::new(
             ErrorKind::TimedOut,
@@ -298,7 +313,7 @@ impl Netlink {
         let request = Request::new(libc::RTM_GETADDR, DUMP, [0; 8]);
         self.query(
             request,
-            Instant::now() + TIMEOUT,
+            now()? + TIMEOUT,
             |nets: &mut Vec<IpNet>, kind, body| {
                 if kind == libc::RTM_NEWADDR
                     && let Some(net) = local_address(index, body)?

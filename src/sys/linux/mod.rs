@@ -10,11 +10,11 @@ mod uring;
 #[path = "nouring.rs"]
 mod uring;
 
-use std::fs::File;
-use std::io::{Error, ErrorKind, Result};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
-use std::sync::{Arc, RwLock};
+use crate::os::fd::{BorrowedFd, OwnedFd, RawFd};
+use crate::os::{Error, ErrorKind, Mutex, Result, lock};
+use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
+#[cfg(feature = "std")]
+use std::os::fd::{AsFd, AsRawFd, FromRawFd};
 
 use fastun_wire::{Framing, MAX_PREFIX, Prefix, Takes, VIRTIO_HEADER};
 
@@ -39,7 +39,7 @@ pub struct Tunnel {
     /// The flags the queues are opened with, for opening more.
     flags: libc::c_int,
     /// Queues are only ever added, so a queue lives as long as the device.
-    queues: RwLock<Vec<Arc<Queue>>>,
+    queues: Mutex<Vec<Arc<Queue>>>,
     /// The size of the `virtio_net_hdr` in front of every frame, or zero without offloads.
     vnet_len: usize,
     offload: Offload,
@@ -101,7 +101,7 @@ impl super::Tunnel for Tunnel {
             interface: Interface::bind(&name, namespace)?,
             ethernet: options.ethernet,
             flags,
-            queues: RwLock::new(fds.into_iter().map(|fd| Arc::new(Queue::new(fd))).collect()),
+            queues: Mutex::new(fds.into_iter().map(|fd| Arc::new(Queue::new(fd))).collect()),
             vnet_len,
             offload,
             packet_information: options.packet_information,
@@ -111,7 +111,7 @@ impl super::Tunnel for Tunnel {
     }
 
     fn queues(&self) -> usize {
-        self.queues.read().expect("queues").len()
+        lock(&self.queues).len()
     }
 
     fn source(self: &Arc<Tunnel>, queue: usize, frames: usize) -> Result<Self::Source> {
@@ -161,33 +161,25 @@ impl super::Descriptors for Tunnel {
         Ok(unsafe { BorrowedFd::borrow_raw(fd) })
     }
 
-    fn into_fd(self) -> std::result::Result<OwnedFd, Tunnel> {
-        if self.queues.read().expect("queues").len() != 1 {
-            return Err(self);
-        }
-        let queue = self
-            .queues
-            .write()
-            .expect("queues")
-            .pop()
-            .expect("one queue");
-        match Arc::try_unwrap(queue) {
-            Ok(queue) => Ok(queue.into_fd()),
-            Err(queue) => {
-                self.queues.write().expect("queues").push(queue);
-                Err(self)
+    fn into_fd(self) -> core::result::Result<OwnedFd, Tunnel> {
+        let mut queues = lock(&self.queues);
+        if queues.len() == 1 {
+            match Arc::try_unwrap(queues.pop().expect("one queue")) {
+                Ok(queue) => return Ok(queue.into_fd()),
+                Err(queue) => queues.push(queue),
             }
         }
+        drop(queues);
+        Err(self)
     }
 }
 
 impl super::Adopt for Tunnel {
     fn adopt(fd: OwnedFd, ethernet: bool) -> Result<Tunnel> {
-        let fd = File::from(fd);
         let (name, flags) = match get_iff(fd.as_raw_fd()) {
             Ok(found) => found,
             Err(error) if refused_to_application(&error) => {
-                validate_vpn_descriptor(&fd)?;
+                validate_vpn_descriptor(fd.as_raw_fd())?;
                 (String::new(), libc::IFF_TUN | libc::IFF_NO_PI)
             }
             Err(error) => return Err(error),
@@ -214,7 +206,7 @@ impl super::Adopt for Tunnel {
             interface,
             ethernet,
             flags: flags & !libc::IFF_PERSIST,
-            queues: RwLock::new(vec![Arc::new(Queue::new(fd.into()))]),
+            queues: Mutex::new(vec![Arc::new(Queue::new(fd))]),
             vnet_len,
             offload,
             packet_information: flags & libc::IFF_NO_PI == 0,
@@ -243,7 +235,7 @@ impl Tunnel {
         }
         let name = self.interface.name()?;
         let (fd, _) = attach(open_tun()?, Some(&name), self.flags)?;
-        let mut queues = self.queues.write().expect("queues");
+        let mut queues = lock(&self.queues);
         queues.push(Arc::new(Queue::new(fd)));
         Ok(queues.len() - 1)
     }
@@ -258,7 +250,7 @@ impl Tunnel {
     }
 
     fn queue(&self, queue: usize) -> Result<Arc<Queue>> {
-        let queues = self.queues.read().expect("queues");
+        let queues = lock(&self.queues);
         queues.get(queue).cloned().ok_or_else(|| {
             Error::new(
                 ErrorKind::InvalidInput,
@@ -309,7 +301,7 @@ fn open_tun() -> Result<OwnedFd> {
     open_clone_device(c"/dev/net/tun")
 }
 
-fn open_clone_device(path: &std::ffi::CStr) -> Result<OwnedFd> {
+fn open_clone_device(path: &core::ffi::CStr) -> Result<OwnedFd> {
     // SAFETY: a plain open of a NUL-terminated path.
     let fd = unsafe {
         libc::open(
@@ -330,7 +322,7 @@ fn open_clone_device(path: &std::ffi::CStr) -> Result<OwnedFd> {
 
 fn attach(fd: OwnedFd, name: Option<&str>, flags: libc::c_int) -> Result<(OwnedFd, String)> {
     // SAFETY: `ifreq` is plain old data.
-    let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
+    let mut request: libc::ifreq = unsafe { core::mem::zeroed() };
     if let Some(name) = name {
         copy_name(name, &mut request.ifr_name)?;
     }
@@ -353,11 +345,21 @@ fn refused_to_application(error: &Error) -> bool {
         && matches!(error.raw_os_error(), Some(libc::EACCES | libc::EPERM))
 }
 
-fn validate_vpn_descriptor(fd: &File) -> Result<()> {
+fn metadata(fd: RawFd) -> Result<libc::stat64> {
+    // SAFETY: zero initializes the stat record including its padding fields.
+    let mut stat: libc::stat64 = unsafe { core::mem::zeroed() };
+    // SAFETY: the output points to a complete stat64 record.
+    if unsafe { libc::fstat64(fd, &mut stat) } < 0 {
+        return Err(Error::last_os_error());
+    }
+    Ok(stat)
+}
+
+fn validate_vpn_descriptor(fd: RawFd) -> Result<()> {
     // Linux encodes the TUN driver's major 10 and minor 200 in the low 16 bits of st_rdev.
-    const TUN_DEVICE: u64 = (10 << 8) | 200;
-    let metadata = fd.metadata()?;
-    if !metadata.file_type().is_char_device() || metadata.rdev() != TUN_DEVICE {
+    let stat = metadata(fd)?;
+    let mode = stat.st_mode as libc::mode_t;
+    if mode & libc::S_IFMT != libc::S_IFCHR || stat.st_rdev != ((10 << 8) | 200) {
         return Err(Error::new(
             ErrorKind::InvalidInput,
             "the VPN descriptor does not belong to the TUN driver",
@@ -368,7 +370,7 @@ fn validate_vpn_descriptor(fd: &File) -> Result<()> {
 
 fn get_iff(fd: RawFd) -> Result<(String, libc::c_int)> {
     // SAFETY: `ifreq` is plain old data.
-    let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
+    let mut request: libc::ifreq = unsafe { core::mem::zeroed() };
     // SAFETY: TUNGETIFF writes the `ifreq`.
     if unsafe { libc::ioctl(fd, libc::TUNGETIFF, &mut request) } < 0 {
         return Err(Error::last_os_error());
@@ -430,7 +432,7 @@ fn negotiate(fd: RawFd) -> Result<Offload> {
 
 pub(crate) fn kernel_version() -> (u32, u32) {
     // SAFETY: `utsname` is plain old data that `uname` fills in.
-    let mut name: libc::utsname = unsafe { std::mem::zeroed() };
+    let mut name: libc::utsname = unsafe { core::mem::zeroed() };
     // SAFETY: `name` is writable.
     if unsafe { libc::uname(&mut name) } < 0 {
         return (0, 0);
@@ -501,9 +503,12 @@ mod tests {
 
     #[test]
     fn vpn_descriptor_check_rejects_a_different_character_device() {
+        use std::os::fd::AsRawFd;
         let file = std::fs::File::open("/dev/null").unwrap();
         assert_eq!(
-            validate_vpn_descriptor(&file).unwrap_err().kind(),
+            validate_vpn_descriptor(file.as_raw_fd())
+                .unwrap_err()
+                .kind(),
             ErrorKind::InvalidInput
         );
     }

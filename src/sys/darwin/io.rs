@@ -127,12 +127,15 @@ impl Read for MessageReads {
             most,
         } = self;
         let mut first = 0;
-        let filled = loop {
+        let filled = 'read: loop {
             let asked = (frames - first).min(*most);
             rooms.clear();
             headers.0.clear();
             for slot in first..first + asked {
-                let room = slots.room(slot);
+                let room = match slots.room(slot) {
+                    Ok(room) => room,
+                    Err(error) => break 'read Filled::failed(error),
+                };
                 rooms.push(libc::iovec {
                     iov_base: room.as_mut_ptr().cast(),
                     iov_len: room.len(),
@@ -299,7 +302,7 @@ impl BpfReads {
             return Err(std::io::Error::last_os_error());
         }
         Ok(BpfReads {
-            buffer: Memory::new(size as usize),
+            buffer: Memory::try_new(size as usize)?,
             held: 0..0,
             emptied: false,
         })
@@ -679,7 +682,7 @@ mod tests {
     /// A reader of a BPF device that holds `bytes`, as if a read had just put them there.
     #[cfg(target_os = "macos")]
     fn holding(bytes: &[u8]) -> BpfReads {
-        let buffer = Memory::new(bytes.len());
+        let buffer = Memory::try_new(bytes.len()).unwrap();
         // SAFETY: the memory is new and as long as the bytes.
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer.start().as_ptr(), bytes.len())
@@ -798,7 +801,7 @@ mod tests {
         let mut stats = ReaderStats::default();
 
         let mut reads = BpfReads {
-            buffer: Memory::new(records.len() + SLOT),
+            buffer: Memory::try_new(records.len() + SLOT).unwrap(),
             held: 0..0,
             emptied: false,
         };
@@ -814,7 +817,7 @@ mod tests {
         assert_eq!(stats.calls, 1);
 
         let mut reads = BpfReads {
-            buffer: Memory::new(records.len() + SLOT - 1),
+            buffer: Memory::try_new(records.len() + SLOT - 1).unwrap(),
             held: 0..0,
             emptied: false,
         };
