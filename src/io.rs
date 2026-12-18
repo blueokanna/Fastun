@@ -3,6 +3,7 @@
 use std::fmt;
 use std::future::poll_fn;
 use std::io::{self, IoSlice, IoSliceMut};
+use std::ops::Range;
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
@@ -27,10 +28,6 @@ const SLICE: Duration = Duration::from_micros(1000);
 
 /// Frames a reader holds per batch unless told otherwise.
 const FRAMES: usize = 64;
-
-/// The pieces of a packet one write takes: `writev` takes 1024 (`UIO_MAXIOV`), and the device's
-/// prefix comes first.
-const PIECES: usize = 1023;
 
 /// How one end of a queue waits for its device.
 pub trait Wait {
@@ -136,7 +133,9 @@ impl Filled {
 ///
 /// Every frame that [`Source::fill`] lists lies in memory that no other listed frame shares and
 /// that stays valid, and untouched by the source, until the source fills again, is told by
-/// [`Source::release`] that the frame is done with, or is dropped.
+/// [`Source::release`] that the frame is done with, or is dropped. A loan with a block
+/// must be the sole loan of that block, lie within it, and retain the source `Arc` until
+/// release. The source must regain exclusive access before reusing the block.
 pub unsafe trait Source: Wait + Send {
     /// Reads the frames that are ready into the source's own memory, without waiting, and lists
     /// them in order. Frames lent before are done with.
@@ -220,25 +219,6 @@ impl Blocking {
 
     fn signal(&self) -> Option<&sys::Signal> {
         self.interrupt.as_ref().map(|interrupt| &*interrupt.signal)
-    }
-}
-
-struct Vectored<'a> {
-    prefix: &'a [u8],
-    bufs: &'a [IoSlice<'a>],
-}
-
-impl Writes for Vectored<'_> {
-    fn count(&self) -> usize {
-        1
-    }
-
-    fn pieces<'a>(&'a self, _index: usize, mut each: impl FnMut(&'a [u8])) {
-        for piece in std::iter::once(self.prefix).chain(self.bufs.iter().map(|buf| &**buf)) {
-            if !piece.is_empty() {
-                each(piece);
-            }
-        }
     }
 }
 
@@ -397,8 +377,15 @@ pub struct Batch<'a> {
     first: usize,
 }
 
-/// A frame of a [`Batch`], lent by the reader. It is used where it lies, as the [`Frame`] it
-/// dereferences to, or taken out of the batch to be kept.
+/// A frame borrowed from a receive batch. The bytes can be edited in place, but
+/// the frame cannot be replaced independently of its backing receive block.
+///
+/// ```compile_fail
+/// use fastun::{Frame, LentFrame};
+/// fn replace<'a>(loan: &mut LentFrame<'a>, other: Frame<'a>) {
+///     **loan = other;
+/// }
+/// ```
 pub struct LentFrame<'a> {
     frame: Frame<'a>,
     loan: &'a mut Loan,
@@ -410,20 +397,19 @@ pub struct LentFrame<'a> {
 /// Where the reader had read the frame into a block of its own, the frame keeps that block,
 /// about 64 KiB whatever the frame's length, and gives it back to the reader when it is dropped.
 pub struct OwnedFrame {
-    data: NonNull<u8>,
-    len: usize,
+    bytes: OwnedBytes,
     link: usize,
     checksum: Checksum,
     gso: Option<Gso>,
-    /// The block the bytes lie in; without one they are an allocation of their own.
-    block: Option<Arc<Block>>,
 }
 
-// SAFETY: the bytes belong to the frame alone: a block the reader no longer touches, or an
-// allocation of the frame's own.
-unsafe impl Send for OwnedFrame {}
-// SAFETY: as above; shared access only reads the bytes.
-unsafe impl Sync for OwnedFrame {}
+enum OwnedBytes {
+    Pooled {
+        block: Arc<Block>,
+        range: Range<usize>,
+    },
+    Copied(Box<[u8]>),
+}
 
 /// What a reader has done so far.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -879,58 +865,9 @@ impl<L: Layer> Writer<L> {
     }
 
     fn put_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<()> {
-        let takes = self.sink.takes();
-        let size = bufs
-            .iter()
-            .try_fold(0usize, |size, buf| size.checked_add(buf.len()))
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "the packet length overflows")
-            })?;
-        if size > takes.max_frame {
-            let reason = format!(
-                "a packet is longer than the {} bytes the device takes",
-                takes.max_frame
-            );
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, reason));
-        }
-        if bufs.iter().filter(|buf| !buf.is_empty()).count() > PIECES {
-            let reason = format!("a packet comes in more than the {PIECES} pieces a write takes");
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, reason));
-        }
-        let first = bufs
-            .iter()
-            .find(|buf| !buf.is_empty())
-            .and_then(|buf| buf.first());
-        let version = first.map(|byte| byte >> 4);
-        if takes.framing.prefix.family().is_some() && !matches!(version, Some(4 | 6)) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the address-family prefix requires an IPv4 or IPv6 packet",
-            ));
-        }
-        let (prefix, len) = takes.framing.prefix.plain(version == Some(6))?;
-        let limits = self.plan.limits();
-        let wire_bytes = size
-            .checked_add(len)
-            .filter(|size| *size <= limits.max_wire_bytes)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "the transmit batch exceeds the encoded byte limit",
-                )
-            })?;
-        if limits.max_packets == 0 || limits.max_writes == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the transmit batch excludes device writes",
-            ));
-        }
-        let list = Vectored {
-            prefix: &prefix[..len],
-            bufs,
-        };
+        let list = self.sink.takes().vectored(self.plan.limits(), bufs)?;
         self.backlog
-            .submit(&mut self.sink, &list, wire_bytes, 1, &mut self.stats)
+            .submit(&mut self.sink, &list, list.wire_bytes(), 1, &mut self.stats)
     }
 
     fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -985,6 +922,22 @@ impl Batch<'_> {
 }
 
 impl<'a> LentFrame<'a> {
+    /// Mutably borrows the frame bytes. Preserve the layout described by the offload metadata.
+    pub fn data_mut(&mut self) -> &mut [u8] {
+        self.frame.data_mut()
+    }
+
+    /// Completes a partial checksum and records the new state for later visits to this batch.
+    pub fn complete_checksum(&mut self) {
+        self.frame.complete_checksum();
+        self.loan.checksum = self.frame.checksum();
+    }
+
+    /// Splits the frame in place. Later segments overwrite bytes of earlier segments.
+    pub fn segments(&mut self) -> Segments<'_> {
+        self.frame.segments()
+    }
+
     /// How many bytes the block has that the frame lies in alone: a frame that is taken out of
     /// its batch keeps that block, so [`LentFrame::into_owned`] copies nothing and the frame
     /// holds this much memory, whatever its own length. `None` for a frame that is copied when
@@ -1010,8 +963,7 @@ impl<'a> LentFrame<'a> {
         let (checksum, gso) = (frame.checksum(), frame.gso());
         let bytes = frame.into_data();
         loan.taken = true;
-        let (link, len) = (loan.link, bytes.len());
-        match loan.block {
+        let bytes = match loan.block {
             Some(block) => {
                 // SAFETY: the source holds the block for as long as the frame is lent, and the
                 // batch that lent it is still borrowed: the block is alive and shared from here.
@@ -1019,27 +971,18 @@ impl<'a> LentFrame<'a> {
                     Arc::increment_strong_count(block.as_ptr());
                     Arc::from_raw(block.as_ptr())
                 };
-                OwnedFrame {
-                    data: NonNull::from(bytes).cast(),
-                    len,
-                    link,
-                    checksum,
-                    gso,
-                    block: Some(block),
-                }
+                let start = bytes.as_ptr().addr() - block.start().as_ptr().addr();
+                let range = start..start + bytes.len();
+                assert!(range.end <= block.len(), "frame outside its receive block");
+                OwnedBytes::Pooled { block, range }
             }
-            None => {
-                let copy = Box::into_raw(Box::<[u8]>::from(&*bytes));
-                let data = NonNull::new(copy).expect("a box is never null").cast();
-                OwnedFrame {
-                    data,
-                    len,
-                    link,
-                    checksum,
-                    gso,
-                    block: None,
-                }
-            }
+            None => OwnedBytes::Copied(Box::from(&*bytes)),
+        };
+        OwnedFrame {
+            bytes,
+            link: loan.link,
+            checksum,
+            gso,
         }
     }
 }
@@ -1052,23 +995,28 @@ impl<'a> std::ops::Deref for LentFrame<'a> {
     }
 }
 
-impl std::ops::DerefMut for LentFrame<'_> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.frame
-    }
-}
-
 impl OwnedFrame {
     /// The bytes: the IP packet, or the Ethernet frame on a layer 2 device.
     pub fn data(&self) -> &[u8] {
-        // SAFETY: `len` bytes at `data` belong to the frame, which is borrowed.
-        unsafe { std::slice::from_raw_parts(self.data.as_ptr(), self.len) }
+        match &self.bytes {
+            OwnedBytes::Copied(bytes) => bytes,
+            // SAFETY: into_owned checked the range. The pool cannot reuse the block while held.
+            OwnedBytes::Pooled { block, range } => unsafe {
+                std::slice::from_raw_parts(block.start().as_ptr().add(range.start), range.len())
+            },
+        }
     }
 
     /// The bytes, for rewriting headers in place. Keep the lengths as they are.
     pub fn data_mut(&mut self) -> &mut [u8] {
-        // SAFETY: `len` bytes at `data` belong to the frame alone, which is borrowed alone.
-        unsafe { std::slice::from_raw_parts_mut(self.data.as_ptr(), self.len) }
+        match &mut self.bytes {
+            OwnedBytes::Copied(bytes) => bytes,
+            // SAFETY: this frame owns the only loan of the checked range. The reader
+            // replaces its slot before writing to a block with an outstanding owner.
+            OwnedBytes::Pooled { block, range } => unsafe {
+                std::slice::from_raw_parts_mut(block.start().as_ptr().add(range.start), range.len())
+            },
+        }
     }
 
     /// How far the transport checksum is done.
@@ -1115,39 +1063,15 @@ impl AsRef<[u8]> for OwnedFrame {
     }
 }
 
-impl Drop for OwnedFrame {
-    fn drop(&mut self) {
-        if self.block.is_none() {
-            // SAFETY: without a block the bytes are a box of their own, which nothing else
-            // refers to.
-            drop(unsafe {
-                Box::from_raw(std::ptr::slice_from_raw_parts_mut(
-                    self.data.as_ptr(),
-                    self.len,
-                ))
-            });
-        }
-    }
-}
-
 /// The frame's bytes as `Bytes`, to share and slice them without copying. A frame that keeps a
 /// block of its reader's keeps it until the last of the `Bytes` is dropped.
 #[cfg(feature = "bytes")]
 impl From<OwnedFrame> for bytes::Bytes {
     fn from(frame: OwnedFrame) -> bytes::Bytes {
-        if frame.block.is_some() {
-            return bytes::Bytes::from_owner(frame);
+        match frame.bytes {
+            OwnedBytes::Copied(bytes) => bytes::Bytes::from(bytes),
+            OwnedBytes::Pooled { .. } => bytes::Bytes::from_owner(frame),
         }
-        let frame = std::mem::ManuallyDrop::new(frame);
-        // SAFETY: without a block the bytes are a box of their own, which moves out of a frame
-        // that is not dropped.
-        let bytes = unsafe {
-            Box::from_raw(std::ptr::slice_from_raw_parts_mut(
-                frame.data.as_ptr(),
-                frame.len,
-            ))
-        };
-        bytes::Bytes::from(bytes)
     }
 }
 
@@ -1203,26 +1127,31 @@ mod tests {
 
     use super::*;
 
+    const BARE: Takes = Takes {
+        framing: fastun_wire::Framing {
+            prefix: fastun_wire::Prefix::None,
+            ethernet: false,
+        },
+        tcp: false,
+        udp: false,
+        udp_max_segments: 0,
+        max_frame: 1500,
+    };
+
     #[test]
     fn a_backlog_keeps_writes_in_order() {
         let (header, payload) = (*b"ab", *b"c");
         let pieces = [IoSlice::new(&header), IoSlice::new(&payload)];
         let mut backlog = Backlog::default();
         assert!(backlog.is_empty());
-        backlog.keep(
-            &Vectored {
-                prefix: b"",
-                bufs: &pieces,
-            },
-            0,
-        );
-        backlog.keep(
-            &Vectored {
-                prefix: b"d",
-                bufs: &pieces[1..],
-            },
-            0,
-        );
+        let limits = BatchLimits::default();
+        backlog
+            .keep(&BARE.vectored(limits, &pieces).unwrap(), 0, 3)
+            .unwrap();
+        let second = [IoSlice::new(b"d"), IoSlice::new(b""), pieces[1]];
+        backlog
+            .keep(&BARE.vectored(limits, &second).unwrap(), 0, 5)
+            .unwrap();
         let mut bytes = Vec::new();
         assert_eq!(backlog.count(), 2);
         gather(&backlog, 0, &mut bytes);
@@ -1232,6 +1161,28 @@ mod tests {
         assert_eq!((backlog.count(), &bytes[..]), (1, &b"dc"[..]));
         backlog.done(1);
         assert!(backlog.is_empty());
+    }
+
+    #[test]
+    fn a_changed_payload_cannot_grow_a_deferred_batch() {
+        use std::cell::Cell;
+
+        struct Payload(Cell<&'static [u8]>);
+        impl AsRef<[u8]> for Payload {
+            fn as_ref(&self) -> &[u8] {
+                self.0.get()
+            }
+        }
+
+        let body = [Payload(Cell::new(b"a"))];
+        let packets = [Pieces::new(b"h", &body); 2];
+        let mut plan = Plan::new();
+        let writes = plan.prepare(&BARE, &packets).unwrap();
+        let mut backlog = Backlog::default();
+        body[0].0.set(b"too long");
+        let err = backlog.keep(&writes, 0, writes.wire_bytes()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(backlog.pending(), PendingWrites::default());
     }
 
     #[test]
@@ -1251,16 +1202,7 @@ mod tests {
 
         impl Sink for OneWrite {
             fn takes(&self) -> Takes {
-                Takes {
-                    framing: fastun_wire::Framing {
-                        prefix: fastun_wire::Prefix::None,
-                        ethernet: false,
-                    },
-                    tcp: false,
-                    udp: false,
-                    udp_max_segments: 0,
-                    max_frame: 1500,
-                }
+                BARE
             }
 
             fn write(&mut self, _: &impl Writes, _: &mut WriterStats) -> io::Result<usize> {
@@ -1316,9 +1258,9 @@ mod tests {
         let block = blocks.remove(0);
         // SAFETY: the block is held alone, and nothing else refers to its memory.
         let raw = unsafe { std::slice::from_raw_parts_mut(block.start().as_ptr(), block.len()) };
-        raw[..4].copy_from_slice(b"abcd");
+        raw[10..14].copy_from_slice(b"abcd");
         let decoded = Decoded {
-            start: 0,
+            start: 10,
             len: 4,
             link: 0,
             checksum: Checksum::Unverified,
@@ -1331,10 +1273,49 @@ mod tests {
             frame: Frame::trusted(bytes, 0, Checksum::Unverified, None),
             loan: &mut loan,
         };
-        let owned = frame.into_owned();
+        let mut owned = frame.into_owned();
         drop((block, blocks, pool));
         assert_eq!(owned.data(), b"abcd");
-        drop(owned);
+        owned.data_mut()[0] = b'X';
+        assert_eq!(owned.data(), b"Xbcd");
+        #[cfg(feature = "bytes")]
+        assert_eq!(bytes::Bytes::from(owned), &b"Xbcd"[..]);
+    }
+
+    #[test]
+    fn checksum_survives_a_second_visit_and_driver_buffer_reuse() {
+        let mut raw = [0, 0, 1, 2];
+        let mut loan = Loan::new(
+            &mut raw,
+            Decoded {
+                start: 0,
+                len: 4,
+                link: 0,
+                checksum: Checksum::Partial {
+                    start: 0,
+                    offset: 0,
+                },
+                gso: None,
+            },
+            None,
+        );
+        let visit = |loan: &mut Loan, detach: bool| {
+            // SAFETY: the driver buffer is still held and each visit ends before the next.
+            let bytes = unsafe { loan.bytes() };
+            let mut frame = LentFrame {
+                frame: Frame::trusted(bytes, 0, loan.checksum, None),
+                loan,
+            };
+            frame.complete_checksum();
+            detach.then(|| frame.into_owned())
+        };
+        visit(&mut loan, false);
+        let owned = visit(&mut loan, true).unwrap();
+        raw.fill(0);
+        assert_eq!(owned.checksum(), Checksum::Valid);
+        assert_eq!(owned.data(), &[0xfe, 0xfd, 1, 2]);
+        #[cfg(feature = "bytes")]
+        assert_eq!(bytes::Bytes::from(owned), &[0xfe, 0xfd, 1, 2][..]);
     }
 
     #[test]

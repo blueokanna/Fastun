@@ -154,15 +154,12 @@ impl<B: AsRef<[u8]>, L: Layer> Sink<B> for PacketSink<B, L> {
         let limits = this.writer.batch_limits();
         let bytes = item.as_ref();
         let count = this.packets.len() + 1;
-        let fits = this
-            .bytes
-            .len()
-            .checked_add(bytes.len())
-            .and_then(|size| size.checked_add(count * takes.framing.prefix.len()))
-            .is_some_and(|size| size <= limits.max_wire_bytes);
-        if bytes.len() > takes.max_frame.min(PACKET)
+        // Reject a malformed item before it can invalidate packets already staged.
+        let encoded = takes.vectored(limits, &[bytes])?.wire_bytes();
+        let staged = this.bytes.len() + this.packets.len() * takes.framing.prefix.len();
+        if bytes.len() > PACKET
             || count > limits.max_packets.min(limits.max_writes).min(BATCH)
-            || !fits
+            || encoded > limits.max_wire_bytes.saturating_sub(staged)
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

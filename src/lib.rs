@@ -3,8 +3,15 @@
 //! The default `std` feature enables the host backends. With default features disabled,
 //! [`wire`] provides framing, checksums and in-place segmentation without an allocator.
 //! Use [`PlanStorage`] for bounded transmit planning or enable `alloc` for growable storage.
+//! On Linux and Android, `alloc` also enables device configuration, blocking I/O and
+//! nonblocking attempts. The application provides an allocator and links the system C library.
 
 #![cfg_attr(not(feature = "std"), no_std)]
+
+#[cfg(feature = "alloc")]
+extern crate alloc;
+#[cfg(all(test, not(feature = "std")))]
+extern crate std;
 
 #[cfg(all(
     feature = "std",
@@ -27,24 +34,41 @@ compile_error!(
 /// Portable packet primitives and device framing.
 pub use fastun_wire as wire;
 pub use fastun_wire::{
-    BatchLimits, Checksum, Frame, Gso, GsoKind, Packet, Pieces, PlanStorage, Segments, WireError, checksum,
+    BatchLimits, Checksum, Frame, Gso, GsoKind, Packet, Pieces, PlanStorage, Segments, WireError,
+    checksum,
 };
 
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", all(feature = "alloc", any(target_os = "linux", target_os = "android"))))]
 #[cfg_attr(not(unix), allow(dead_code))]
 mod block;
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", all(feature = "alloc", any(target_os = "linux", target_os = "android"))))]
 mod device;
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", all(feature = "alloc", any(target_os = "linux", target_os = "android"))))]
 mod io;
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", all(feature = "alloc", any(target_os = "linux", target_os = "android"))))]
 mod layer;
+#[cfg(any(feature = "std", all(feature = "alloc", any(target_os = "linux", target_os = "android"))))]
+pub mod os;
 #[cfg(feature = "futures")]
 mod stream;
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", all(feature = "alloc", any(target_os = "linux", target_os = "android"))))]
 mod sys;
 
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", all(feature = "alloc", any(target_os = "linux", target_os = "android"))))]
+mod exports {
+    pub use super::device::{Builder, Device, Offload, Tun};
+    pub use super::io::{
+        Batch, Interrupt, LentFrame, OwnedFrame, PendingWrites, Queue, Reader, ReaderStats, Writer,
+        WriterStats,
+    };
+    pub use super::layer::{Ip, Layer};
+    pub use ipnet::IpNet;
+
+    #[cfg(target_os = "linux")]
+    pub use super::device::Uring;
+    #[cfg(windows)]
+    pub use super::device::WintunLevel;
+
 #[cfg(any(
     target_os = "linux",
     target_os = "android",
@@ -54,33 +78,10 @@ mod sys;
     target_os = "openbsd",
     windows
 ))]
-pub use device::Tap;
-#[cfg(all(feature = "std", target_os = "linux"))]
-pub use device::Uring;
-#[cfg(all(feature = "std", windows))]
-pub use device::WintunLevel;
-#[cfg(feature = "std")]
-pub use device::{Builder, Device, Offload, Tun};
-#[cfg(feature = "std")]
-pub use io::{
-    Batch, Interrupt, LentFrame, OwnedFrame, PendingWrites, Queue, Reader, ReaderStats, Writer,
-    WriterStats,
-};
-#[cfg(feature = "std")]
-pub use ipnet::IpNet;
-#[cfg(feature = "std")]
-#[cfg(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "macos",
-    target_os = "freebsd",
-    target_os = "netbsd",
-    target_os = "openbsd",
-    windows
-))]
-pub use layer::Ethernet;
-#[cfg(feature = "std")]
-pub use layer::{Ip, Layer};
+    pub use super::{device::Tap, layer::Ethernet};
+}
+#[cfg(any(feature = "std", all(feature = "alloc", any(target_os = "linux", target_os = "android"))))]
+pub use exports::*;
 #[cfg(feature = "futures")]
 pub use stream::{PacketSink, PacketStream};
 

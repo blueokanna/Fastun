@@ -55,8 +55,7 @@ impl Backlog {
             .map_err(io::Error::other)?;
         stats.packets += packets as u64;
         let consumed = sink.write(writes, stats)?;
-        self.keep(writes, consumed);
-        Ok(())
+        self.keep(writes, consumed, wire_bytes)
     }
 
     pub(super) fn drain(
@@ -83,11 +82,28 @@ impl Backlog {
             .map_or(0, |previous| self.ends[previous])
     }
 
-    pub(super) fn keep(&mut self, list: &impl Writes, from: usize) {
+    pub(super) fn keep(&mut self, list: &impl Writes, from: usize, limit: usize) -> io::Result<()> {
         for index in from..list.count() {
-            list.pieces(index, |piece| self.bytes.extend_from_slice(piece));
+            let start = self.bytes.len();
+            let mut fits = true;
+            list.pieces(index, |piece| {
+                // A caller-supplied AsRef can return a different slice on a later visit.
+                // Never allocate beyond the preflight reservation after a partial write.
+                fits &= piece.len() <= limit.saturating_sub(self.bytes.len());
+                if fits {
+                    self.bytes.extend_from_slice(piece);
+                }
+            });
+            if !fits || self.bytes.len() == start {
+                self.clear();
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "packet pieces changed after transmit planning",
+                ));
+            }
             self.ends.push(self.bytes.len());
         }
+        Ok(())
     }
 
     pub(super) fn done(&mut self, count: usize) {

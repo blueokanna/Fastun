@@ -71,15 +71,6 @@ fuzz_target!(|input: Vec<(u8, u16, Vec<u8>)>| {
         takes(family, false, false),
         takes(tun_hdr, true, false),
     ] {
-        // Empty packets make writes without a frame, which no device hands back.
-        if packets.iter().any(|packet| packet.data.is_empty()) {
-            let whole = fastun_wire::Plan::new().plan(&takes, &packets);
-            assert_eq!(
-                fastun_wire::Plan::new().plan_parts(&takes, &pieces).is_ok(),
-                whole.is_ok()
-            );
-            continue;
-        }
         let (mut whole, mut cut) = (
             plan_and_read(&takes, &packets),
             plan_and_read(&takes, &pieces),

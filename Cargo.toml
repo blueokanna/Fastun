@@ -17,7 +17,7 @@ version.workspace = true
 authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "TUN and TAP interfaces on Linux, Android, the Apple systems, FreeBSD, NetBSD, OpenBSD, illumos and Windows, with batched and offloaded packet I/O"
+description = "TUN/TAP queues with batched I/O, segmentation offload and no_std support on Linux and Android"
 license.workspace = true
 repository.workspace = true
 readme = "README.md"
@@ -26,8 +26,8 @@ categories = ["network-programming", "asynchronous", "os"]
 
 [features]
 default = ["std"]
-alloc = ["fastun-wire/alloc"]
-std = ["alloc", "fastun-wire/std", "dep:ipnet", "dep:libc", "dep:windows-sys"]
+alloc = ["fastun-wire/alloc", "dep:ipnet", "dep:libc"]
+std = ["alloc", "fastun-wire/std", "ipnet/std", "libc/std", "dep:windows-sys"]
 uring = ["std", "dep:io-uring"]
 tokio = ["std", "dep:tokio"]
 async-io = ["std", "dep:async-io"]
@@ -39,11 +39,13 @@ fastun-wire = { path = "wire", version = "0.1.0", default-features = false }
 bytes = { version = "1.12", optional = true }
 futures-core = { version = "0.3.34", optional = true }
 futures-sink = { version = "0.3.34", optional = true }
-ipnet = { version = "2", optional = true }
+
+[target.'cfg(any(unix, windows))'.dependencies]
+ipnet = { version = "2.12", default-features = false, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 async-io = { version = "2.6", optional = true }
-libc = { version = "0.2.180", optional = true }
+libc = { version = "0.2.191", default-features = false, optional = true }
 tokio = { version = "1.54", features = ["net", "rt"], optional = true }
 
 [target.'cfg(all(target_os = "linux", target_pointer_width = "64"))'.dependencies]

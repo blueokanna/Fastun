@@ -311,7 +311,11 @@ impl crate::io::Sink for Sink {
     }
 }
 
-fn capture<'a>(list: &'a impl Writes, index: usize, parts: &mut [&'a [u8]]) -> Result<(usize, usize)> {
+fn capture<'a>(
+    list: &'a impl Writes,
+    index: usize,
+    parts: &mut [&'a [u8]],
+) -> Result<(usize, usize)> {
     let mut size = 0usize;
     let mut count = 0;
     list.pieces(index, |piece| {
@@ -324,7 +328,10 @@ fn capture<'a>(list: &'a impl Writes, index: usize, parts: &mut [&'a [u8]]) -> R
         }
     });
     if size > MAX_PACKET {
-        return Err(Error::new(ErrorKind::InvalidInput, "packet exceeds the Wintun send limits"));
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "packet exceeds the Wintun send limits",
+        ));
     }
     Ok((count, size))
 }

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Instant;
 
-use fastun_wire::{Framing, Prefix, Takes, Writes};
+use fastun_wire::{Framing, Prefix, Takes, Writes, gather_into};
 use windows_sys::Win32::Foundation::{
     ERROR_DEVICE_NOT_CONNECTED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE, ERROR_IO_PENDING,
     ERROR_OPERATION_ABORTED, HANDLE,
@@ -405,11 +405,7 @@ impl crate::io::Sink for Sink {
                 }
             }
             let buffer = self.writes[self.next].buffer();
-            let mut size = 0;
-            list.pieces(index, |piece| {
-                buffer[size..size + piece.len()].copy_from_slice(piece);
-                size += piece.len();
-            });
+            let size = gather_into(list, index, buffer)?;
             self.start(size, stats)?;
         }
         Ok(list.count())

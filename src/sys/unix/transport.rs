@@ -313,18 +313,45 @@ impl IoVecs {
         self.0.clear();
     }
 
-    /// Appends the pieces of write `index` of `list`, and returns how many they are.
-    pub(crate) fn gather(&mut self, list: &impl Writes, index: usize) -> usize {
+    /// Appends one frame and returns the number of slices and their total byte length.
+    pub(crate) fn gather(&mut self, list: &impl Writes, index: usize) -> (usize, usize) {
         let before = self.0.len();
+        let mut size = 0usize;
         list.pieces(index, |piece| {
+            size = size.saturating_add(piece.len());
             self.0.push(libc::iovec {
                 iov_base: piece.as_ptr().cast_mut().cast(),
                 iov_len: piece.len(),
             })
         });
-        self.0.len() - before
+        (self.0.len() - before, size)
     }
 
+    /// A short write cannot be resumed. The next write would start a new frame.
+    #[cfg(not(target_os = "ios"))]
+    pub(crate) fn write_frame(
+        &mut self,
+        fd: RawFd,
+        list: &impl Writes,
+        index: usize,
+        stats: &mut WriterStats,
+    ) -> io::Result<()> {
+        self.clear();
+        let (count, size) = self.gather(list, index);
+        if size == 0 || count > fastun_wire::MAX_PIECES || size > isize::MAX as usize {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        stats.calls += 1;
+        // SAFETY: list lends each slice through the system call. The count is bounded above.
+        let result = retry(|| unsafe { libc::writev(fd, self.as_ptr(), count as libc::c_int) });
+        self.clear();
+        if result? != size {
+            return Err(io::Error::new(ErrorKind::WriteZero, "short device write"));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_vendor = "apple")]
     pub(crate) fn len(&self) -> usize {
         self.0.len()
     }
@@ -350,14 +377,7 @@ impl Write for Gathered {
         stats: &mut WriterStats,
     ) -> io::Result<usize> {
         for index in 0..list.count() {
-            self.iov.clear();
-            self.iov.gather(list, index);
-            stats.calls += 1;
-            // SAFETY: the pointers refer to pieces that `list` lends for this call.
-            let result = retry(|| unsafe {
-                libc::writev(fd, self.iov.as_ptr(), self.iov.len() as libc::c_int)
-            });
-            self.iov.clear();
+            let result = self.iov.write_frame(fd, list, index, stats);
             if let Wrote::Full = wrote(result, stats)? {
                 return Ok(index);
             }
@@ -395,12 +415,13 @@ pub(crate) enum Wrote {
 /// What a write came to: counted as taken, counted as dropped when the system refused it on its
 /// own, such as a packet it found malformed or a write to an interface that is down, or an error
 /// when the device is gone.
-pub(crate) fn wrote<T>(result: io::Result<T>, stats: &mut WriterStats) -> io::Result<Wrote> {
+pub(crate) fn wrote(result: io::Result<()>, stats: &mut WriterStats) -> io::Result<Wrote> {
     let Err(error) = result else {
         stats.writes += 1;
         return Ok(Wrote::Taken);
     };
     match error.raw_os_error() {
+        None => Err(error),
         Some(libc::EAGAIN) => Ok(Wrote::Full),
         Some(code) if gone(code) => Err(error),
         _ => {
@@ -425,6 +446,45 @@ pub(crate) fn gone(code: i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_short_write_is_never_counted_or_retried_as_a_frame() {
+        use fastun_wire::{BatchLimits, Framing, Prefix};
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        let mut fds = [-1; 2];
+        // SAFETY: pipe2 fills both slots with new descriptors on success.
+        assert_eq!(
+            unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) },
+            0
+        );
+        // SAFETY: each end is now owned exactly once.
+        let [_read, write] = fds.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+        let fd = write.as_raw_fd();
+        // SAFETY: this command takes no further argument.
+        let capacity = unsafe { libc::fcntl(fd, libc::F_GETPIPE_SZ) };
+        assert!(capacity > 0);
+        let takes = Takes {
+            framing: Framing {
+                ethernet: false,
+                prefix: Prefix::None,
+            },
+            tcp: false,
+            udp: false,
+            udp_max_segments: 0,
+            max_frame: usize::MAX,
+        };
+        let body = vec![0; capacity as usize];
+        let pieces = [&b"x"[..], &body];
+        let list = takes.vectored(BatchLimits::default(), &pieces).unwrap();
+        let mut stats = WriterStats::default();
+        let error = Gathered::default()
+            .write(fd, &list, &mut stats)
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::WriteZero);
+        assert_eq!((stats.calls, stats.writes, stats.dropped), (1, 0, 0));
+    }
 
     #[test]
     fn a_slot_whose_frame_was_taken_gets_another_block() {

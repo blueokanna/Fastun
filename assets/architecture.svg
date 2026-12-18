@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 298" role="img" aria-labelledby="title desc">
-  <title id="title">fastun 0.1.0 feature boundaries</title>
-  <desc id="desc">The allocator-free fastun-wire core is used by the optional allocation-backed transmit planner and by the standard library host I/O layer.</desc>
+  <title id="title">fastun feature boundaries</title>
+  <desc id="desc">The packet core includes a fixed-capacity transmit planner. The alloc feature adds growable storage for that planner. Host devices and queue I/O require std.</desc>
   <style>
     .label { fill: #9bb5c8; font: 600 16px ui-monospace, Consolas, monospace }
     .title { fill: #f1f8fc; font: 700 26px system-ui, sans-serif }
@@ -9,7 +9,7 @@
   </style>
   <rect width="960" height="298" rx="20" fill="#101c28"/>
   <text class="title" x="30" y="49">fastun</text>
-  <text class="label" x="930" y="48" text-anchor="end">0.1.0</text>
+  <text class="label" x="930" y="48" text-anchor="end">Cargo features</text>
   <g fill="#172b3a" stroke="#3a586d">
     <rect x="30" y="80" width="278" height="188" rx="12"/>
     <rect x="341" y="80" width="278" height="188" rx="12"/>
@@ -17,24 +17,24 @@
   </g>
   <path d="M308 174h33m278 0h33" stroke="#7ee8ba" stroke-width="2"/>
   <g class="tag">
-    <text x="48" y="111">no_std</text>
-    <text x="359" y="111">alloc</text>
-    <text x="670" y="111">std</text>
+    <text x="48" y="111">no_std · core</text>
+    <text x="359" y="111">no_std + alloc</text>
+    <text x="670" y="111">std · default</text>
   </g>
   <g class="title">
     <text x="48" y="149">Packet core</text>
-    <text x="359" y="149">Transmit planner</text>
+    <text x="359" y="149">Growable storage</text>
     <text x="670" y="149">Host device I/O</text>
   </g>
   <g class="body">
-    <text x="48" y="192">Device framing</text>
-    <text x="48" y="216">Internet checksums</text>
-    <text x="48" y="240">In-place segmentation</text>
-    <text x="359" y="192">TCP and UDP flow joining</text>
-    <text x="359" y="216">Encoded batch limits</text>
-    <text x="359" y="240">Borrowed packet pieces</text>
+    <text x="48" y="192">Framing and checksums</text>
+    <text x="48" y="216">Segmentation and coalescing</text>
+    <text x="48" y="240">Fixed storage · PlanStorage</text>
+    <text x="359" y="192">Reusable buffers · Plan</text>
+    <text x="359" y="216">Same planner and limits</text>
+    <text x="359" y="240">Gather writes into a Vec</text>
     <text x="670" y="192">TUN and TAP queues</text>
     <text x="670" y="216">Interface configuration</text>
-    <text x="670" y="240">Optional reactor integration</text>
+    <text x="670" y="240">Readiness and backpressure</text>
   </g>
 </svg>

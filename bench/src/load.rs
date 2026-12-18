@@ -1,15 +1,13 @@
 //! Traffic for the reflector where iperf3 is not installed, on plain threads and blocking
 //! sockets.
 //!
-//!   fastun-load serve <address>                 TCP and UDP sinks on port 5300, a TCP source on 5301 and
-//!                                        a UDP echo on 5302
-//!   fastun-load up <address> <seconds> [gbit]   TCP to the sink, as fast as it goes or paced to that
-//!                                        many Gbit/s, prints Gbit/s
-//!   fastun-load down <address> <seconds>        TCP from the source, prints Gbit/s
-//!   fastun-load udp <address> <seconds> <size>  four UDP senders, prints packets per second received
-//!   fastun-load echo <address> <count>          a datagram to the echo every 10 ms, prints the round
-//!                                        trip of each that came back, in milliseconds: a ping
-//!                                        where the system's own counts whole milliseconds
+//! ```text
+//! fastun-load serve <address>                 TCP and UDP sinks on 5300, TCP source on 5301, UDP echo on 5302
+//! fastun-load up <address> <seconds> [gbit]   TCP upload in Gbit/s, optionally rate limited
+//! fastun-load down <address> <seconds>        TCP download in Gbit/s
+//! fastun-load udp <address> <seconds> <size>  Received packets per second with four UDP senders
+//! fastun-load echo <address> <count>          UDP round-trip time in milliseconds, sampled every 10 ms
+//! ```
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};

@@ -512,6 +512,10 @@ async fn streams_and_sinks() {
         }
         .udp(format!("reply {round}").as_bytes());
         sink.feed(reply).await.unwrap();
+        if round == 0 {
+            let error = sink.feed(Vec::new()).await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
     }
     sink.flush().await.unwrap();
     let mut answer = [0u8; 64];
@@ -1068,7 +1072,13 @@ fn routes_through_the_interface() {
         .unwrap();
     let name = device.name().unwrap();
     let (mut reader, _writer) = ends(queues);
-    device.add_route(net("10.86.0.0/16"), None).unwrap();
+    for result in [
+        device.add_route(net("10.86.0.0/16"), Some(ip("fd85::2"))),
+        device.remove_route(net("fd86::/48"), Some(ip("10.85.0.2"))),
+    ] {
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+    device.add_route(net("10.86.3.4/16"), None).unwrap();
     device
         .add_route(net("10.87.0.0/16"), Some(ip("10.85.0.2")))
         .unwrap();
@@ -1097,7 +1107,7 @@ fn routes_through_the_interface() {
     device
         .remove_route(net("10.87.0.0/16"), Some(ip("10.85.0.2")))
         .unwrap();
-    device.remove_route(net("fd86::/48"), None).unwrap();
+    device.remove_route(net("fd86::7/48"), None).unwrap();
     assert_ne!(route_device("10.86.1.1"), name);
     assert_ne!(route_device("10.87.1.1"), name);
     assert!(

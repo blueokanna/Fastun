@@ -210,7 +210,7 @@ impl Write for MessageWrites {
             // Up to the first empty write: the system says of a call with an empty message that
             // it took the messages before it, and sends none of them.
             for index in next..total.min(next + SEND_BATCH) {
-                let pieces = iov.gather(list, index);
+                let (pieces, _) = iov.gather(list, index);
                 if pieces == 0 {
                     break;
                 }
@@ -267,7 +267,7 @@ fn send(fd: RawFd, headers: &[msghdr_x], stats: &mut WriterStats) -> Result<usiz
                 sent += taken;
                 stats.writes += taken as u64;
             }
-            Err(error) => match wrote::<usize>(Err(error), stats)? {
+            Err(error) => match wrote(Err(error), stats)? {
                 Wrote::Taken => sent += 1,
                 Wrote::Full => break,
             },
@@ -387,21 +387,12 @@ pub struct BpfWrites {
 impl Write for BpfWrites {
     fn write(&mut self, fd: RawFd, list: &impl List, stats: &mut WriterStats) -> Result<usize> {
         for index in 0..list.count() {
-            self.iov.clear();
-            if self.iov.gather(list, index) == 0 {
-                // An empty write goes nowhere: the device refuses it.
-                stats.dropped += 1;
-                continue;
-            }
-            stats.calls += 1;
-            // SAFETY: the pointers refer to pieces that `list` lends for this call.
-            let result = retry(|| unsafe {
-                libc::writev(fd, self.iov.as_ptr(), self.iov.len() as libc::c_int)
-            });
-            self.iov.clear();
-            match result {
-                Ok(_) => stats.writes += 1,
-                Err(error) if matches!(error.raw_os_error(), Some(libc::EBADF | libc::ENXIO)) => {
+            match self.iov.write_frame(fd, list, index, stats) {
+                Ok(()) => stats.writes += 1,
+                Err(error)
+                    if error.kind() == ErrorKind::WriteZero
+                        || matches!(error.raw_os_error(), Some(libc::EBADF | libc::ENXIO)) =>
+                {
                     return Err(error);
                 }
                 Err(_) => stats.dropped += 1,

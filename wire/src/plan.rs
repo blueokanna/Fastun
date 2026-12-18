@@ -3,11 +3,13 @@
 //! Writes borrow payload from the input and keep new headers in reusable scratch storage.
 
 mod storage;
+mod vectored;
 
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 use storage::Buffer;
 pub use storage::PlanStorage;
+pub use vectored::Vectored;
 
 use crate::WireError;
 use crate::cut::{Cut, MAX_HEADER, complete_into, segment_header_len_head};
@@ -26,7 +28,7 @@ pub const MAX_PIECES: usize = 1024;
 /// The kernel turns a TCP segment size below this into this.
 const MIN_TCP_SEGMENT: usize = 8;
 
-/// What a device takes.
+/// Encoding and offload capabilities negotiated with the destination device.
 #[derive(Clone, Copy, Debug)]
 pub struct Takes {
     /// How its frames are laid out.
@@ -42,6 +44,20 @@ pub struct Takes {
 }
 
 impl Takes {
+    fn check_frame(&self, len: usize, first: Option<u8>) -> Result<(), WireError> {
+        if len == 0 {
+            return Err(invalid("a device write requires a nonempty frame"));
+        }
+        if self.framing.prefix.family().is_some()
+            && !matches!(first.map(|byte| byte >> 4), Some(4 | 6))
+        {
+            return Err(invalid(
+                "the address-family prefix requires an IPv4 or IPv6 packet",
+            ));
+        }
+        Ok(())
+    }
+
     /// Whether the device can be told what a packet leaves to it: a segment to cut or a
     /// checksum to complete. The checksum field has to lie in the first 64 KiB, which is as far
     /// as a virtio header reaches.
@@ -123,6 +139,23 @@ impl Default for BatchLimits {
     }
 }
 
+impl BatchLimits {
+    fn encoded_size(
+        self,
+        used: usize,
+        frames: usize,
+        bytes: usize,
+        prefix: usize,
+    ) -> Result<usize, WireError> {
+        frames
+            .checked_mul(prefix)
+            .and_then(|prefixes| bytes.checked_add(prefixes))
+            .and_then(|extra| used.checked_add(extra))
+            .filter(|total| *total <= self.max_wire_bytes)
+            .ok_or_else(|| invalid("the transmit batch exceeds the encoded byte limit"))
+    }
+}
+
 /// One write: its scratch, then each member's bytes from `skip` on.
 #[derive(Clone, Copy, Debug)]
 struct Write {
@@ -173,7 +206,6 @@ impl Planner<'static> {
             ..Self::default()
         }
     }
-
 }
 
 impl Planner<'_> {
@@ -256,12 +288,9 @@ impl Planner<'_> {
         if writes > limit - self.writes.len() {
             return Err(invalid("the transmit batch exceeds the device write limit"));
         }
-        let total = writes
-            .checked_mul(prefix_len)
-            .and_then(|prefixes| frame_bytes.checked_add(prefixes))
-            .and_then(|additional| self.wire_bytes.checked_add(additional))
-            .filter(|total| *total <= self.limits.max_wire_bytes)
-            .ok_or_else(|| invalid("the transmit batch exceeds the encoded byte limit"))?;
+        let total = self
+            .limits
+            .encoded_size(self.wire_bytes, writes, frame_bytes, prefix_len)?;
         self.writes.reserve(writes)?;
         self.wire_bytes = total;
         Ok(())
@@ -273,7 +302,8 @@ impl Planner<'_> {
         joins: bool,
         packets: &[P],
     ) -> Result<(), WireError> {
-        self.writes.reserve(packets.len().min(self.limits.max_writes))?;
+        self.writes
+            .reserve(packets.len().min(self.limits.max_writes))?;
         for (index, packet) in packets.iter().enumerate() {
             self.add(takes, joins, index as u32, packet, packets)?;
         }
@@ -304,13 +334,7 @@ impl Planner<'_> {
             return Err(invalid("the packet has too many pieces for one write"));
         }
         let whole = Head::of(packet)?;
-        if takes.framing.prefix.family().is_some()
-            && !matches!(first_byte(packet).map(|byte| byte >> 4), Some(4 | 6))
-        {
-            return Err(invalid(
-                "the address-family prefix requires an IPv4 or IPv6 packet",
-            ));
-        }
+        takes.check_frame(whole.len, first_byte(packet))?;
         // Where the head does not say everything about a packet, its headers may go on past
         // the head: they are read again from a copy of the packet's first bytes.
         if packet.pieces() == 0 || whole.bytes.len() >= whole.len.min(MAX_HEADER) {
@@ -416,11 +440,15 @@ impl Planner<'_> {
         let (Some(info), Some(key)) = (info, key) else {
             return raw(self, None);
         };
-        if info.header_len > packet.head().len() {
+        if info.header_len > packet.head().len().min(MAX_HEADER) {
             return raw(self, Some(key));
         }
-        // A run gets new headers: an IPv4 UDP datagram without a checksum would get one, and an
-        // IPv4 header whose checksum is wrong a right one.
+        // Only scan payload checksums for packets eligible to join a run.
+        let candidate = Candidate::new(head, &info, takes, pieces);
+        if !candidate.joinable {
+            return raw(self, Some(key));
+        }
+        // A joined run rewrites checksums. Preserve unsummed UDP and corrupt packets verbatim.
         let trusted = info.summed(data)
             && match checksum {
                 Checksum::Partial { start, offset } => {
@@ -433,10 +461,6 @@ impl Planner<'_> {
                 }
             };
         if !trusted {
-            return raw(self, Some(key));
-        }
-        let candidate = Candidate::new(head, &info, takes, pieces);
-        if !candidate.joinable {
             return raw(self, Some(key));
         }
         if let Some(write) = self.table.get(&key)
@@ -732,7 +756,10 @@ fn too_long() -> WireError {
     invalid("the packet exceeds the device's frame limit")
 }
 
-fn extend_scratch<'a>(scratch: &'a mut Buffer<'_, u8>, additional: usize) -> Result<&'a mut [u8], WireError> {
+fn extend_scratch<'a>(
+    scratch: &'a mut Buffer<'_, u8>,
+    additional: usize,
+) -> Result<&'a mut [u8], WireError> {
     if additional > u32::MAX as usize - scratch.len() {
         return Err(batch_too_large());
     }
@@ -750,7 +777,9 @@ pub struct Planned<'a, P> {
 
 impl<P> Planned<'_, P> {
     /// Total encoded length, including prefixes and repeated segment headers.
-    pub fn wire_bytes(&self) -> usize { self.wire_bytes }
+    pub fn wire_bytes(&self) -> usize {
+        self.wire_bytes
+    }
 }
 
 impl<P> Clone for Planned<'_, P> {
@@ -884,17 +913,17 @@ impl FlowTable<'_> {
     fn reset(&mut self, packets: usize) -> Result<(), WireError> {
         #[cfg(feature = "alloc")]
         if let Buffer::Heap(slots) = &mut self.slots {
-        let size = packets
-            .checked_mul(2)
-            .and_then(usize::checked_next_power_of_two)
-            .ok_or_else(batch_too_large)?
-            .max(64);
-        if slots.len() < size {
-            slots
-                .try_reserve(size - slots.len())
-                .map_err(|_| batch_too_large())?;
-            slots.resize(size, Slot::default());
-        }
+            let size = packets
+                .checked_mul(2)
+                .and_then(usize::checked_next_power_of_two)
+                .ok_or_else(batch_too_large)?
+                .max(64);
+            if slots.len() < size {
+                slots
+                    .try_reserve(size - slots.len())
+                    .map_err(|_| batch_too_large())?;
+                slots.resize(size, Slot::default());
+            }
         }
         debug_assert!(self.slots.len() >= packets);
         self.forget();
@@ -943,6 +972,28 @@ impl FlowTable<'_> {
             write,
             key,
         };
+    }
+}
+
+/// Copies one encoded frame, including its device prefix, into caller-owned storage.
+/// Returns the number of bytes written. If the index is invalid, the frame is empty,
+/// or `out` is too small, discard any bytes copied for this frame.
+pub fn gather_into(writes: &impl Writes, index: usize, out: &mut [u8]) -> Result<usize, WireError> {
+    if index >= writes.count() {
+        return Err(invalid("write index outside the batch"));
+    }
+    let mut size = Some(0usize);
+    writes.pieces(index, |piece| {
+        size = size.and_then(|start| {
+            let end = start.checked_add(piece.len())?;
+            out.get_mut(start..end)?.copy_from_slice(piece);
+            Some(end)
+        });
+    });
+    match size {
+        None => Err(invalid("the output buffer is too small for this frame")),
+        Some(0) => Err(invalid("a device write requires a nonempty frame")),
+        Some(len) => Ok(len),
     }
 }
 
@@ -1720,7 +1771,20 @@ mod tests {
                 flow.id = flow.id.wrapping_add(1);
             }
             let views: Vec<Packet<'_>> = packets.iter().map(|(_, p)| Packet::new(p)).collect();
-            let plan = planned(&virtio(udp, false), &views);
+            let device = virtio(udp, false);
+            let plan = planned(&device, &views);
+            // The two storage modes must emit identical device bytes for these four
+            // interleaved flows, even when the fixed table has a different capacity.
+            let mut storage = PlanStorage::<200, 200, { 200 * (vnet::LEN + 72) }>::new();
+            let mut bounded = storage.planner(BatchLimits::default());
+            let fixed = bounded.prepare(&device, &views).unwrap();
+            prop_assert_eq!(fixed.count(), plan.writes.len());
+            prop_assert_eq!(fixed.wire_bytes(), plan.wire_bytes());
+            let mut bytes = Vec::new();
+            for index in 0..fixed.count() {
+                gather(&fixed, index, &mut bytes);
+                prop_assert_eq!(&bytes, &write(&plan, &views, index));
+            }
             let out = written(&plan, &views);
             prop_assert_eq!(out.len(), packets.len());
             for flow in 0..4 {
@@ -1886,8 +1950,20 @@ mod tests {
             [&BSD.inet6.to_be_bytes()[..], &packet].concat()
         );
         let nothing: [Pieces<'_, Vec<u8>>; 1] = [Pieces::new(&[], &[])];
-        let plan = planned(&bare(), &nothing);
-        assert_eq!(every_write(&plan, &nothing), [Vec::<u8>::new()]);
+        assert!(Plan::new().prepare(&bare(), &nothing).is_err());
+    }
+
+    #[test]
+    fn deep_vlan_stacks_do_not_generate_undecodable_gso_headers() {
+        let ip = Flow::udp(true).packet(0, &payload(1, 32));
+        let mut frame = vec![0; 12];
+        frame.extend([0x81, 0, 0, 1].repeat(50));
+        frame.extend([0x86, 0xdd]);
+        frame.extend(ip);
+        let packets = [Packet::new(&frame); 2];
+        let plan = planned(&virtio(true, true), &packets);
+        assert_eq!(counts(&plan), [1, 1]);
+        assert_eq!(&write(&plan, &packets, 0)[vnet::LEN..], &frame);
     }
 
     proptest! {

@@ -22,6 +22,10 @@ mod bsdlike;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) mod linux;
+// Run the Linux wire format tests on hosts without a netlink socket as well.
+#[cfg(all(test, not(any(target_os = "linux", target_os = "android"))))]
+#[path = "linux/netlink/codec.rs"]
+mod netlink_codec;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use linux::{Interface, Tunnel as Tun, Tunnel as Tap};
 

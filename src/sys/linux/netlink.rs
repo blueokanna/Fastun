@@ -9,9 +9,9 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr;
 use std::time::{Duration, Instant};
 
+use crate::IpNet;
 use crate::device::Address;
 use crate::sys::unix::{transport::retry, wait};
-use crate::IpNet;
 use codec::{CREATE_EXCLUSIVE, DUMP, HEADER, Request, attributes, invalid, word};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -31,9 +31,15 @@ impl Netlink {
     pub fn new() -> Result<Self> {
         // SAFETY: no pointer arguments. The returned socket is owned by this call.
         let raw = unsafe {
-            libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, libc::NETLINK_ROUTE)
+            libc::socket(
+                libc::AF_NETLINK,
+                libc::SOCK_RAW | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+                libc::NETLINK_ROUTE,
+            )
         };
-        if raw < 0 { return Err(Error::last_os_error()); }
+        if raw < 0 {
+            return Err(Error::last_os_error());
+        }
         // SAFETY: raw is a new, valid descriptor.
         let socket = unsafe { OwnedFd::from_raw_fd(raw) };
         // Connect assigns a local port without an explicit bind, which Android restricts.
@@ -42,9 +48,17 @@ impl Netlink {
         peer.nl_family = libc::AF_NETLINK as libc::sa_family_t;
         // SAFETY: peer covers the full address and outlives connect.
         retry(|| unsafe {
-            libc::connect(raw, ptr::from_ref(&peer).cast(), size_of::<libc::sockaddr_nl>() as libc::socklen_t) as isize
+            libc::connect(
+                raw,
+                ptr::from_ref(&peer).cast(),
+                size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+            ) as isize
         })?;
-        Ok(Self { socket, seq: 0, buffer: vec![0; 64 * 1024] })
+        Ok(Self {
+            socket,
+            seq: 0,
+            buffer: vec![0; 64 * 1024],
+        })
     }
 
     fn send(&self, bytes: &[u8], deadline: Instant) -> Result<()> {
@@ -54,7 +68,9 @@ impl Netlink {
             match retry(|| unsafe { libc::send(fd, bytes.as_ptr().cast(), bytes.len(), 0) }) {
                 Ok(sent) if sent == bytes.len() => return Ok(()),
                 Ok(_) => return Err(ErrorKind::WriteZero.into()),
-                Err(error) if error.kind() == ErrorKind::WouldBlock => wait(fd, libc::POLLOUT, None, Some(deadline))?,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    wait(fd, libc::POLLOUT, None, Some(deadline))?
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -70,19 +86,33 @@ impl Netlink {
             // SAFETY: both output buffers are writable for the lengths passed to recvfrom.
             let result = retry(|| unsafe {
                 peer_len = size_of::<libc::sockaddr_nl>() as libc::socklen_t;
-                libc::recvfrom(fd, self.buffer.as_mut_ptr().cast(), self.buffer.len(), libc::MSG_TRUNC,
-                    ptr::from_mut(&mut peer).cast(), &mut peer_len)
+                libc::recvfrom(
+                    fd,
+                    self.buffer.as_mut_ptr().cast(),
+                    self.buffer.len(),
+                    libc::MSG_TRUNC,
+                    ptr::from_mut(&mut peer).cast(),
+                    &mut peer_len,
+                )
             });
             match result {
                 Ok(size) => {
                     // The sender address comes from the socket, unlike nlmsg_pid in the data.
                     if peer_len as usize != size_of::<libc::sockaddr_nl>()
                         || i32::from(peer.nl_family) != libc::AF_NETLINK
-                        || peer.nl_pid != 0 || peer.nl_groups != 0 { continue; }
-                    if !(HEADER..=self.buffer.len()).contains(&size) { return Err(invalid()); }
+                        || peer.nl_pid != 0
+                        || peer.nl_groups != 0
+                    {
+                        continue;
+                    }
+                    if !(HEADER..=self.buffer.len()).contains(&size) {
+                        return Err(invalid());
+                    }
                     return Ok(&self.buffer[..size]);
                 }
-                Err(error) if error.kind() == ErrorKind::WouldBlock => wait(fd, libc::POLLIN, None, Some(deadline))?,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    wait(fd, libc::POLLIN, None, Some(deadline))?
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -91,8 +121,12 @@ impl Netlink {
 
     /// Fold replies directly from the datagram. Each interrupted dump starts with
     /// a fresh result and a new sequence number, under the original deadline.
-    fn query<T: Default>(&mut self, mut request: Request, deadline: Instant,
-        visit: impl Fn(&mut T, u16, &[u8]) -> Result<()>) -> Result<T> {
+    fn query<T: Default>(
+        &mut self,
+        mut request: Request,
+        deadline: Instant,
+        visit: impl Fn(&mut T, u16, &[u8]) -> Result<()>,
+    ) -> Result<T> {
         for _ in 0..DUMP_ATTEMPTS {
             self.seq = self.seq.wrapping_add(1).max(1);
             let mut response = request.response(self.seq);
@@ -100,11 +134,18 @@ impl Netlink {
             let mut result = T::default();
             loop {
                 let datagram = self.receive(deadline)?;
-                if response.consume(datagram, |kind, body| visit(&mut result, kind, body))? { break; }
+                if response.consume(datagram, |kind, body| visit(&mut result, kind, body))? {
+                    break;
+                }
             }
-            if !response.interrupted { return Ok(result); }
+            if !response.interrupted {
+                return Ok(result);
+            }
         }
-        Err(Error::new(ErrorKind::Interrupted, "the interface list changed during every netlink dump"))
+        Err(Error::new(
+            ErrorKind::Interrupted,
+            "the interface list changed during every netlink dump",
+        ))
     }
 
     fn apply(&mut self, request: Request) -> Result<()> {
@@ -113,12 +154,17 @@ impl Netlink {
 
     fn link(&mut self, index: u32) -> Result<Link> {
         let request = link_request(libc::RTM_GETLINK, index, 0, 0);
-        self.query(request, Instant::now() + TIMEOUT, |result: &mut Option<Link>, kind, body| {
-            if kind == libc::RTM_NEWLINK {
-                *result = Some(Link::parse(index, body)?);
-            }
-            Ok(())
-        })?.ok_or_else(|| Error::other("the kernel did not report the link"))
+        self.query(
+            request,
+            Instant::now() + TIMEOUT,
+            |result: &mut Option<Link>, kind, body| {
+                if kind == libc::RTM_NEWLINK {
+                    *result = Some(Link::parse(index, body)?);
+                }
+                Ok(())
+            },
+        )?
+        .ok_or_else(|| Error::other("the kernel did not report the link"))
     }
 
     fn set_link(&mut self, index: u32, kind: u16, value: &[u8]) -> Result<()> {
@@ -127,11 +173,18 @@ impl Netlink {
         self.apply(request)
     }
 
-    pub fn flags(&mut self, index: u32) -> Result<u32> { Ok(self.link(index)?.flags) }
+    pub fn flags(&mut self, index: u32) -> Result<u32> {
+        Ok(self.link(index)?.flags)
+    }
 
     pub fn set_up(&mut self, index: u32, up: bool) -> Result<()> {
         let mask = libc::IFF_UP as u32;
-        self.apply(link_request(libc::RTM_SETLINK, index, if up { mask } else { 0 }, mask))
+        self.apply(link_request(
+            libc::RTM_SETLINK,
+            index,
+            if up { mask } else { 0 },
+            mask,
+        ))
     }
 
     pub fn set_name(&mut self, index: u32, name: &str) -> Result<()> {
@@ -144,7 +197,9 @@ impl Netlink {
     }
 
     pub fn mtu(&mut self, index: u32) -> Result<u32> {
-        self.link(index)?.mtu.ok_or_else(|| Error::other("the kernel did not report the MTU"))
+        self.link(index)?
+            .mtu
+            .ok_or_else(|| Error::other("the kernel did not report the MTU"))
     }
 
     pub fn set_mtu(&mut self, index: u32, mtu: u32) -> Result<()> {
@@ -152,7 +207,9 @@ impl Netlink {
     }
 
     pub fn tx_queue_len(&mut self, index: u32) -> Result<u32> {
-        self.link(index)?.tx_queue_len.ok_or_else(|| Error::other("the kernel did not report the transmit queue length"))
+        self.link(index)?
+            .tx_queue_len
+            .ok_or_else(|| Error::other("the kernel did not report the transmit queue length"))
     }
 
     pub fn set_tx_queue_len(&mut self, index: u32, length: u32) -> Result<()> {
@@ -160,7 +217,9 @@ impl Netlink {
     }
 
     pub fn mac_address(&mut self, index: u32) -> Result<[u8; 6]> {
-        self.link(index)?.mac.ok_or_else(|| Error::other("the kernel did not report a hardware address"))
+        self.link(index)?
+            .mac
+            .ok_or_else(|| Error::other("the kernel did not report a hardware address"))
     }
 
     pub fn set_mac_address(&mut self, index: u32, mac: [u8; 6]) -> Result<()> {
@@ -170,16 +229,24 @@ impl Netlink {
     pub fn add_address(&mut self, index: u32, address: Address, prefix_route: bool) -> Result<()> {
         let net = address.net;
         let mut flags = libc::IFA_F_PERMANENT;
-        if net.addr().is_ipv6() { flags |= libc::IFA_F_NODAD; }
-        if !prefix_route { flags |= IFA_F_NOPREFIXROUTE; }
+        if net.addr().is_ipv6() {
+            flags |= libc::IFA_F_NODAD;
+        }
+        if !prefix_route {
+            flags |= IFA_F_NOPREFIXROUTE;
+        }
         let mut request = address_request(libc::RTM_NEWADDR, index, net, flags)?;
         request.ip(libc::IFA_ADDRESS, address.peer.unwrap_or(net.addr()))?;
-        if let (IpNet::V4(ip), None) = (net, address.peer) && ip.prefix_len() < 31 {
+        if let (IpNet::V4(ip), None) = (net, address.peer)
+            && ip.prefix_len() < 31
+        {
             request.attribute(libc::IFA_BROADCAST, &ip.broadcast().octets())?;
         }
         request.attribute(IFA_FLAGS, &flags.to_ne_bytes())?;
         self.apply(request)?;
-        if let IpAddr::V6(ip) = net.addr() { self.await_delivery(index, ip)?; }
+        if let IpAddr::V6(ip) = net.addr() {
+            self.await_delivery(index, ip)?;
+        }
         Ok(())
     }
 
@@ -203,26 +270,44 @@ impl Netlink {
             match answer {
                 Ok(true) => return Ok(()),
                 Ok(false) => {}
-                Err(e) if matches!(e.raw_os_error(), Some(libc::ENETUNREACH | libc::EHOSTUNREACH | libc::ESRCH)) => {}
+                Err(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(libc::ENETUNREACH | libc::EHOSTUNREACH | libc::ESRCH)
+                    ) => {}
                 Err(e) => return Err(e),
             }
             std::thread::sleep(Duration::from_micros(200));
         }
-        Err(Error::new(ErrorKind::TimedOut, format!("no local route for {address} on interface {index}")))
+        Err(Error::new(
+            ErrorKind::TimedOut,
+            format!("no local route for {address} on interface {index}"),
+        ))
     }
 
     pub fn remove_address(&mut self, index: u32, net: IpNet) -> Result<()> {
-        self.apply(address_request(libc::RTM_DELADDR, index, net, libc::IFA_F_PERMANENT)?)
+        self.apply(address_request(
+            libc::RTM_DELADDR,
+            index,
+            net,
+            libc::IFA_F_PERMANENT,
+        )?)
     }
 
     pub fn addresses(&mut self, index: u32) -> Result<Vec<IpNet>> {
         let request = Request::new(libc::RTM_GETADDR, DUMP, [0; 8]);
-        self.query(request, Instant::now() + TIMEOUT, |nets: &mut Vec<IpNet>, kind, body| {
-            if kind == libc::RTM_NEWADDR && let Some(net) = local_address(index, body)? {
-                nets.push(net);
-            }
-            Ok(())
-        })
+        self.query(
+            request,
+            Instant::now() + TIMEOUT,
+            |nets: &mut Vec<IpNet>, kind, body| {
+                if kind == libc::RTM_NEWADDR
+                    && let Some(net) = local_address(index, body)?
+                {
+                    nets.push(net);
+                }
+                Ok(())
+            },
+        )
     }
 
     pub fn add_route(&mut self, index: u32, net: IpNet, via: Option<IpAddr>) -> Result<()> {
@@ -253,8 +338,13 @@ struct Link {
 impl Link {
     fn parse(index: u32, body: &[u8]) -> Result<Self> {
         let (header, attrs) = body.split_at_checked(16).ok_or_else(invalid)?;
-        if word(&header[4..8])? != index { return Err(invalid()); }
-        let mut link = Self { flags: word(&header[8..12])?, ..Self::default() };
+        if word(&header[4..8])? != index {
+            return Err(invalid());
+        }
+        let mut link = Self {
+            flags: word(&header[8..12])?,
+            ..Self::default()
+        };
         attributes(attrs, |kind, value| {
             match kind {
                 libc::IFLA_MTU => link.mtu = Some(word(value)?),
@@ -269,7 +359,11 @@ impl Link {
 }
 
 fn family(net: IpNet) -> u8 {
-    if net.addr().is_ipv4() { libc::AF_INET as u8 } else { libc::AF_INET6 as u8 }
+    if net.addr().is_ipv4() {
+        libc::AF_INET as u8
+    } else {
+        libc::AF_INET6 as u8
+    }
 }
 
 fn address_request(kind: u16, index: u32, net: IpNet, flags: u32) -> Result<Request> {
@@ -278,7 +372,11 @@ fn address_request(kind: u16, index: u32, net: IpNet, flags: u32) -> Result<Requ
     header[1] = net.prefix_len();
     header[2] = flags as u8;
     header[4..].copy_from_slice(&index.to_ne_bytes());
-    let mode = if kind == libc::RTM_NEWADDR { CREATE_EXCLUSIVE } else { 0 };
+    let mode = if kind == libc::RTM_NEWADDR {
+        CREATE_EXCLUSIVE
+    } else {
+        0
+    };
     let mut request = Request::new(kind, mode, header);
     request.ip(libc::IFA_LOCAL, net.addr())?;
     Ok(request)
@@ -286,17 +384,25 @@ fn address_request(kind: u16, index: u32, net: IpNet, flags: u32) -> Result<Requ
 
 fn local_address(index: u32, body: &[u8]) -> Result<Option<IpNet>> {
     let (header, attrs) = body.split_at_checked(8).ok_or_else(invalid)?;
-    if word(&header[4..])? != index { return Ok(None); }
+    if word(&header[4..])? != index {
+        return Ok(None);
+    }
     let family = i32::from(header[0]);
-    if !matches!(family, libc::AF_INET | libc::AF_INET6) { return Ok(None); }
+    if !matches!(family, libc::AF_INET | libc::AF_INET6) {
+        return Ok(None);
+    }
     let mut local = None;
     attributes(attrs, |kind, value| {
         // On point-to-point links IFA_ADDRESS can describe the peer.
         if kind == libc::IFA_LOCAL || (kind == libc::IFA_ADDRESS && local.is_none()) {
             let ip = if family == libc::AF_INET {
-                IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(value).map_err(|_| invalid())?))
+                IpAddr::V4(Ipv4Addr::from(
+                    <[u8; 4]>::try_from(value).map_err(|_| invalid())?,
+                ))
             } else {
-                IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(value).map_err(|_| invalid())?))
+                IpAddr::V6(Ipv6Addr::from(
+                    <[u8; 16]>::try_from(value).map_err(|_| invalid())?,
+                ))
             };
             local = Some(IpNet::new(ip, header[1]).map_err(|_| invalid())?);
         }
@@ -311,12 +417,22 @@ fn route_request(kind: u16, index: u32, net: IpNet, via: Option<IpAddr>) -> Resu
     header[1] = net.prefix_len();
     header[4] = libc::RT_TABLE_MAIN;
     header[5] = libc::RTPROT_STATIC;
-    header[6] = if via.is_some() { libc::RT_SCOPE_UNIVERSE } else { libc::RT_SCOPE_LINK };
+    header[6] = if via.is_some() {
+        libc::RT_SCOPE_UNIVERSE
+    } else {
+        libc::RT_SCOPE_LINK
+    };
     header[7] = libc::RTN_UNICAST;
-    let mode = if kind == libc::RTM_NEWROUTE { CREATE_EXCLUSIVE } else { 0 };
+    let mode = if kind == libc::RTM_NEWROUTE {
+        CREATE_EXCLUSIVE
+    } else {
+        0
+    };
     let mut request = Request::new(kind, mode, header);
     request.ip(libc::RTA_DST, net.network())?;
-    if let Some(gateway) = via { request.ip(libc::RTA_GATEWAY, gateway)?; }
+    if let Some(gateway) = via {
+        request.ip(libc::RTA_GATEWAY, gateway)?;
+    }
     request.attribute(libc::RTA_OIF, &index.to_ne_bytes())?;
     Ok(request)
 }

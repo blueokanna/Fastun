@@ -21,7 +21,9 @@ mod vnet;
 pub use cut::{Frame, Rest, Segments, take_first};
 pub use framing::{Decoded, Family, Framing, MAX_PREFIX, Prefix, VIRTIO_HEADER};
 pub use packet::{Checksum, Gso, GsoKind, Packet, Parts, Pieces};
-pub use plan::{BatchLimits, MAX_PIECES, PlanStorage, Planned, Planner, Takes, Writes};
+pub use plan::{
+    BatchLimits, MAX_PIECES, PlanStorage, Planned, Planner, Takes, Vectored, Writes, gather_into,
+};
 #[cfg(feature = "alloc")]
 pub use plan::{Plan, gather};
 

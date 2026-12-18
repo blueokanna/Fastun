@@ -402,7 +402,7 @@ impl Write for Writes {
                 if code == -libc::ECANCELED {
                     return Err(Error::from_raw_os_error(libc::ECANCELED));
                 }
-                match wrote::<()>(Err(Error::from_raw_os_error(-code)), stats)? {
+                match wrote(Err(Error::from_raw_os_error(-code)), stats)? {
                     Wrote::Taken => sent += 1,
                     Wrote::Full => return Ok(sent),
                 }
@@ -436,19 +436,11 @@ fn stage(area: &mut [u8], spans: &mut [Range<usize>], list: &impl List, first: u
     let mut end = 0;
     let mut count = 0;
     for (span, index) in spans.iter_mut().zip(first..list.count()) {
-        let start = end;
-        let mut fits = true;
-        list.pieces(index, |piece| {
-            fits &= piece.len() <= area.len() - end;
-            if fits {
-                area[end..end + piece.len()].copy_from_slice(piece);
-                end += piece.len();
-            }
-        });
-        if !fits || end == start {
+        let Ok(size) = fastun_wire::gather_into(list, index, &mut area[end..]) else {
             break;
-        }
-        *span = start..end;
+        };
+        *span = end..end + size;
+        end += size;
         count += 1;
     }
     count

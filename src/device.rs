@@ -680,12 +680,16 @@ impl<L: Layer> Device<L> {
     /// Routes `net` through the interface: to the far end of the link, or through the gateway
     /// `via`.
     pub fn add_route(&self, net: IpNet, via: Option<IpAddr>) -> io::Result<()> {
-        self.tunnel.interface().add_route(route_network(net, via)?, via)
+        self.tunnel
+            .interface()
+            .add_route(route_network(net, via)?, via)
     }
 
     /// Removes a route that [`Device::add_route`] added.
     pub fn remove_route(&self, net: IpNet, via: Option<IpAddr>) -> io::Result<()> {
-        self.tunnel.interface().remove_route(route_network(net, via)?, via)
+        self.tunnel
+            .interface()
+            .remove_route(route_network(net, via)?, via)
     }
 
     /// Sets whether the interface stays after the last handle is dropped.
