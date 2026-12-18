@@ -17,7 +17,7 @@ java = Path(os.environ["JAVA_HOME"]) / "bin"
 app = Path("tests/nostd/android").resolve()
 target = os.environ["FASTUN_TARGET"]
 abi = {"x86_64-linux-android": "x86_64", "aarch64-linux-android": "arm64-v8a"}[target]
-library = app.parent / "target" / target / "release/libfastun_nostd_test.so"
+library = Path(os.environ["FASTUN_NOSTD_DIR"]) / "target" / target / "release/libfastun_nostd_test.so"
 package = "org.fastun.verify"
 exe = ".exe" if os.name == "nt" else ""
 bat = ".bat" if os.name == "nt" else ""

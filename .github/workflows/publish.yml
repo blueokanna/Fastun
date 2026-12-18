@@ -51,7 +51,7 @@ jobs:
             exit 1
           fi
       - name: Verify the package
-        run: cargo package --locked -p fastun --target-dir "$RUNNER_TEMP/fastun-package"
+        run: cargo package --locked --target-dir "$RUNNER_TEMP/fastun-package"
       - name: Check registry status
         id: registry
         run: |
@@ -95,4 +95,4 @@ jobs:
             echo '::error::first publication requires CRATES_IO_BOOTSTRAP_TOKEN in the crates-io environment'
             exit 1
           fi
-          cargo publish --locked -p fastun
+          cargo publish --locked

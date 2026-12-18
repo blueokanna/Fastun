@@ -49,7 +49,7 @@ push_test std fastun std-lib
 push_test std native native-std
 push_test std device device
 push_test std tap tap
-adb push "tests/nostd/target/$FASTUN_TARGET/release/fastun-nostd-test" /data/local/tmp/standalone
+adb push "$FASTUN_NOSTD_DIR/target/$FASTUN_TARGET/release/fastun-nostd-test" /data/local/tmp/standalone
 adb shell chmod 755 /data/local/tmp/standalone
 adb push .github/scripts/android-guest.sh /data/local/tmp/fastun.sh
 adb shell unshare -m -n /system/bin/sh /data/local/tmp/fastun.sh

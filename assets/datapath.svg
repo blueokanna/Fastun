@@ -1,47 +1,111 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 360" role="img" aria-labelledby="title desc">
-  <title id="title">fastun queue data path</title>
-  <desc id="desc">A device frame enters the reader buffer where metadata is decoded. A batch borrows frames for forwarding or in-place segmentation. Transmit planning selects native offload, software segmentation or gathered writes by device capability.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="720" viewBox="0 0 960 720" role="img" aria-labelledby="title desc">
+  <title id="title">Fastun queue data path</title>
+  <desc id="desc">The reader decodes device framing and borrows bytes from native receive buffers, the Wintun ring, or optional io_uring fixed buffers. The recv batch can forward a borrowed Packet with its checksum and segmentation metadata, while recv_packet copies one packet, splitting segments and completing checksums as needed. The writer plans Packet or Pieces batches using destination capabilities and admission limits, then submits native, offloaded, or software-prepared writes. After a short write the writer copies only the unwritten suffix and drains it before accepting a new batch.</desc>
   <defs>
-    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M0 0l10 5-10 5z" fill="#53dca3"/>
+    <linearGradient id="background" x2="1" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#15243a"/>
+      <stop offset=".65" stop-color="#0d1726"/>
+    </linearGradient>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="m0 0 10 5-10 5z" fill="#79adff"/>
+    </marker>
+    <marker id="arrow-mint" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="m0 0 10 5-10 5z" fill="#42e7bd"/>
     </marker>
   </defs>
   <style>
-    .heading { fill: #f1f8fc; font: 700 26px system-ui, sans-serif }
-    .title { fill: #f1f8fc; font: 700 18px system-ui, sans-serif }
-    .body { fill: #c0d6e3; font: 15px system-ui, sans-serif }
-    .label { fill: #7ee8ba; font: 600 15px ui-monospace, Consolas, monospace }
-    .arrow { fill: none; stroke: #53dca3; stroke-width: 2; marker-end: url(#arrow) }
+    text { font-family: system-ui, 'Segoe UI', sans-serif }
+    .heading { fill: #f1f6ff; font-size: 34px; font-weight: 700 }
+    .title { fill: #f1f6ff; font-size: 18px; font-weight: 650 }
+    .body { fill: #bdcde1; font-size: 16px }
+    .api { fill: #f1f6ff; font: 600 16px ui-monospace, Consolas, monospace }
+    .label { font-size: 15px; font-weight: 700; letter-spacing: 1.4px }
+    .panel { fill: #142337; stroke: #2b405a }
+    .card { fill: #182c44; stroke: #304d6c }
+    .blue, .mint { fill: none; stroke-width: 2; stroke-linejoin: round }
+    .blue { stroke: #79adff }
+    .mint { stroke: #42e7bd }
+    .blue.arrow { marker-end: url(#arrow-blue) }
+    .mint.arrow { marker-end: url(#arrow-mint) }
   </style>
-  <rect width="960" height="360" rx="20" fill="#101c28"/>
-  <text class="heading" x="30" y="49">Queue data path</text>
-  <text class="label" x="30" y="90">RECEIVE</text>
-  <text class="label" x="30" y="232">TRANSMIT</text>
-  <g fill="#172b3a" stroke="#3a586d">
-    <rect x="30" y="103" width="260" height="80" rx="11"/>
-    <rect x="350" y="103" width="260" height="80" rx="11"/>
-    <rect x="670" y="103" width="260" height="80" rx="11"/>
-    <rect x="30" y="245" width="260" height="80" rx="11"/>
-    <rect x="350" y="245" width="260" height="80" rx="11"/>
-    <rect x="670" y="245" width="260" height="80" rx="11"/>
+
+  <rect width="960" height="720" rx="24" fill="url(#background)"/>
+  <rect x=".5" y=".5" width="959" height="719" rx="23.5" fill="none" stroke="#293d55"/>
+  <text class="heading" x="36" y="60">Fastun queue data path</text>
+  <text class="body" x="36" y="90">Each TUN/TAP queue splits into a Reader and a Writer.</text>
+  <path d="M36 111H924" stroke="#2b405a"/>
+
+  <rect class="panel" x="36" y="132" width="888" height="218" rx="16"/>
+  <rect class="panel" x="36" y="396" width="888" height="288" rx="16"/>
+  <text class="label" x="56" y="160" fill="#79adff">RECEIVE</text>
+  <text class="label" x="56" y="425" fill="#42e7bd">TRANSMIT</text>
+
+  <g>
+    <rect class="card" x="56" y="177" width="213" height="153" rx="11"/>
+    <text class="title" x="72" y="209">Device sources</text>
+    <text class="body" x="72" y="241">Native receive buffers</text>
+    <text class="body" x="72" y="266">Wintun receive ring</text>
+    <text class="body" x="72" y="291">io_uring fixed buffers</text>
   </g>
-  <path class="arrow" d="M297 143h45"/><path class="arrow" d="M617 143h45"/>
-  <path class="arrow" d="M800 189v48"/>
-  <path class="arrow" d="M662 285h-45"/><path class="arrow" d="M342 285h-45"/>
-  <g class="title">
-    <text x="48" y="133">Device queue</text>
-    <text x="368" y="133">Decode framing</text>
-    <text x="688" y="133">Borrow frames</text>
-    <text x="688" y="275">Packets or pieces</text>
-    <text x="368" y="275">Plan and admit writes</text>
-    <text x="48" y="275">Device queue</text>
+  <g>
+    <rect class="card" x="303" y="177" width="249" height="153" rx="11"/>
+    <text class="title" x="320" y="209">Decode and borrow</text>
+    <text class="body" x="320" y="241">Strip the device prefix</text>
+    <text class="body" x="320" y="266">Read checksum and GSO</text>
+    <text class="body" x="320" y="291">Borrow frame bytes</text>
   </g>
-  <g class="body">
-    <text x="48" y="158">IP or Ethernet plus device prefix</text>
-    <text x="368" y="158">Checksum and segment metadata</text>
-    <text x="688" y="158">Forward, split in place, or retain</text>
-    <text x="688" y="300">Headers and payload slices</text>
-    <text x="368" y="300">Account for prefixes and GSO</text>
-    <text x="48" y="300">Submit using the host backend</text>
+  <g>
+    <rect x="600" y="177" width="300" height="72" rx="11" fill="#1b3452" stroke="#4b75a2"/>
+    <text class="api" x="617" y="206">recv → frame.packet()</text>
+    <text class="body" x="617" y="231">Keep checksum and GSO metadata</text>
+    <rect class="card" x="600" y="258" width="300" height="72" rx="11"/>
+    <text class="api" x="617" y="282">recv_packet</text>
+    <text class="body" x="617" y="303">Copy one packet into caller storage</text>
+    <text class="body" x="617" y="322">Split GSO and complete checksums</text>
   </g>
+  <path class="blue arrow" d="M270 254H297"/>
+  <path class="blue" d="M553 254H575"/>
+  <path class="blue arrow" d="M575 254V213H594"/>
+  <path class="blue arrow" d="M575 254V294H594"/>
+  <path class="blue arrow" d="M901 213H912V372H162V440" stroke-dasharray="5 5"/>
+  <rect x="394" y="359" width="172" height="26" rx="13" fill="#1b3452" stroke="#4b75a2"/>
+  <text x="480" y="377" fill="#aad0ff" font-size="15" font-weight="650" text-anchor="middle">Forward as Packet</text>
+
+  <g>
+    <rect class="card" x="56" y="447" width="213" height="120" rx="11"/>
+    <text class="title" x="72" y="480">Packets or pieces</text>
+    <text class="body" x="72" y="509">Packet or Pieces batch</text>
+    <text class="body" x="72" y="533">Header + payload slices</text>
+  </g>
+  <g>
+    <rect class="card" x="303" y="447" width="249" height="120" rx="11"/>
+    <text class="title" x="320" y="480">Plan and admit</text>
+    <text class="body" x="320" y="509">Use device capabilities</text>
+    <text class="body" x="320" y="533">Limit packets, writes, bytes</text>
+  </g>
+  <g>
+    <rect x="600" y="447" width="300" height="55" rx="11" fill="#173339" stroke="#3d7f77"/>
+    <text class="title" x="617" y="470">Native or offloaded writes</text>
+    <text class="body" x="617" y="491">Encode prefix and offload data</text>
+    <rect class="card" x="600" y="512" width="300" height="55" rx="11"/>
+    <text class="title" x="617" y="535">Software fallback</text>
+    <text class="body" x="617" y="556">Segment and finish checksums</text>
+  </g>
+  <path class="mint arrow" d="M270 507H297"/>
+  <path class="mint" d="M553 507H575"/>
+  <path class="mint arrow" d="M575 507V475H594"/>
+  <path class="mint arrow" d="M575 507V539H594"/>
+
+  <g>
+    <rect class="card" x="56" y="586" width="546" height="80" rx="11"/>
+    <text class="title" x="72" y="611">Backpressure and pending writes</text>
+    <text class="body" x="72" y="635">On a short write, copy only the unwritten suffix.</text>
+    <text class="body" x="72" y="656">Drain before new batches. pending() tracks writes and bytes.</text>
+    <rect class="card" x="661" y="586" width="225" height="80" rx="11"/>
+    <text class="title" x="678" y="620">Device queue</text>
+    <text class="body" x="678" y="644">Submit encoded writes</text>
+  </g>
+  <path class="mint" d="M901 475H912V539"/>
+  <path class="mint arrow" d="M901 539H912V620H892"/>
+  <path class="mint arrow" d="M660 626H608" stroke-dasharray="5 5"/>
 </svg>

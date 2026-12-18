@@ -6,6 +6,35 @@
 
 Linux 和 Android 支持在 `no_std + alloc` 下使用同步设备 I/O。`fastun::wire` 提供设备层共用的帧编解码、校验和及发送规划，可在无堆分配器的环境中运行。
 
+[crates.io](https://crates.io/crates/fastun) · [API 文档](https://docs.rs/fastun)
+
+## 快速开始
+
+```toml
+[dependencies]
+fastun = "0.1"
+```
+
+在 Linux 上使用具备 TUN 创建权限的账户运行以下示例。向 `10.80.0.0/24` 中的另一地址发送 IP 流量，即可从队列读取报文。
+
+```rust
+use fastun::Tun;
+
+fn main() -> std::io::Result<()> {
+    let (_device, mut queues) = Tun::builder()
+        .address("10.80.0.1/24".parse().expect("valid prefix"))
+        .mtu(1500)
+        .build()?;
+    let (mut reader, _writer) = queues.pop().expect("one queue").split()?;
+    let mut packet = [0; 1500];
+    let len = reader.blocking_recv_packet(&mut packet)?;
+    println!("Read {len} bytes from TUN");
+    Ok(())
+}
+```
+
+处理 IP 报文时使用 TUN，需要以太网帧头时使用 TAP。通过设备队列转发并保留卸载元数据时，可使用下文的批量借用接口。
+
 ## 选择构建配置
 
 | `fastun` 的 Cargo 配置 | 可用功能 |
@@ -35,7 +64,8 @@ fastun = { version = "0.1", default-features = false, features = ["alloc"] }
 
 ```sh
 rustup toolchain install nightly-2026-11-08 --profile minimal --component rust-src
-cargo +nightly-2026-11-08 build --locked --manifest-path tests/nostd/Cargo.toml \
+nostd=$(bash .github/scripts/prepare-fixture.sh nostd)
+cargo +nightly-2026-11-08 build --locked --manifest-path "$nostd/Cargo.toml" \
   -Zbuild-std=core,alloc --target x86_64-unknown-linux-gnu --release
 ```
 
@@ -93,38 +123,73 @@ Android 应用先调用 `VpnService.prepare` 请求用户授权，再用 `VpnSer
 
 Linux 下，若固定缓冲区 I/O 不可用，`Uring::Auto` 可回退到直接系统调用。`Uring::Required` 会报告初始化和注册错误。提交结果无法确定时，库会停用当前环并返回错误。两种模式处理小批次时均可能直接调用系统接口。
 
-## 验证
+## 性能
 
-安装 `thumbv6m-none-eabi` 目标后，在工作区根目录执行以下命令。
+### Linux TUN 收发与发送规划
+
+![两版 fastun 在不同包长、批量大小和 TUN 收发方向上的耗时对比](assets/performance-linux.svg)
+
+历史 Linux 测试中，批量为 32 或 128 个 IP 报文时，优化后的发送规划每包耗时降低 **90.5%–92.5%**。1,500 字节报文经过 TUN 与 UDP 套接字时，每包耗时随方向和批量不同，变化介于 **下降 22.2%** 与 **上升 5.2%**。两版均关闭卸载。
+
+### IPv4 与 IPv6 校验和
+
+![两版 fastun 在 Windows 上计算 IPv4、IPv6 伪首部与 UDP 校验和的耗时对比](assets/performance-checksum.svg)
+
+历史 Windows 测试中，伪首部校验和耗时下降 **53.93%–57.35%**，含 64 字节缓冲区的 UDP 校验和耗时下降 **17.20%–20.88%**。两张图均为 Fastun 版本间对照，每个用例对每个版本采集 24 个样本，取中位数。 [测试方法、原始样本与基准源码](assets/benchmarks/README.md)
+
+### 在自己的主机上测量 TCP 和 UDP
+
+从仓库根目录构建两个示例。在测试主机的不同终端启动反射器和流量服务，反射器打印 `ready` 后，再在第三个终端发起流量。
 
 ```sh
-cargo test --locked --workspace --all-features
-cargo test --locked -p fastun --no-default-features
-cargo check --locked -p fastun --no-default-features --features alloc
-cargo check --locked -p fastun --no-default-features --target thumbv6m-none-eabi
-cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-cargo check --locked --manifest-path fuzz/Cargo.toml
+cargo build --locked --release --examples --features tokio
+
+# 终端 1，在具备 TUN 权限的 Linux 测试主机上运行
+sudo target/release/examples/fastun-reflect pass --offload on
+
+# 终端 2
+target/release/examples/fastun-load serve 10.80.0.1
+
+# 终端 3
+target/release/examples/fastun-load up 10.80.0.2 10
+target/release/examples/fastun-load down 10.80.0.2 10
+target/release/examples/fastun-load udp 10.80.0.2 10 1200
+target/release/examples/fastun-load echo 10.80.0.2 200
+```
+
+`up` 和 `down` 分别以 Gbit/s 报告 TCP 上传和下载速度，`udp` 报告每秒收到的数据报数，`echo` 逐笔输出毫秒级往返时间。比较转发模式时，保持其他参数一致，用 `split` 重测。记录内核版本、CPU、MTU、队列数、报文大小及协商后的卸载能力。
+
+## 验证
+
+安装 `thumbv6m-none-eabi` 目标后，在仓库根目录执行以下命令。夹具脚本会在系统临时目录准备独立的测试包。
+
+```sh
+cargo test --locked --all-features
+cargo test --locked --no-default-features
+cargo check --locked --no-default-features --features alloc
+cargo check --locked --no-default-features --target thumbv6m-none-eabi
+cargo clippy --locked --all-targets --all-features -- -D warnings
+fuzz=$(bash .github/scripts/prepare-fixture.sh fuzz)
+cargo check --locked --manifest-path "$fuzz/Cargo.toml"
 ```
 
 默认忽略的集成测试会创建接口并修改路由，应在具备相应权限的专用主机或虚拟机内串行运行。Linux CI 在独立网络命名空间中开启 IPv4 和 IPv6 转发，并挂载该命名空间的 sysfs 供接口统计使用。本地运行 Linux 测试需安装 `iproute2`。
 
 ```sh
-cargo test --locked -p fastun --no-default-features --features alloc --test native -- --ignored --test-threads=1
-cargo test --locked -p fastun --all-features --test native --test device --test tap --test kernel -- --ignored --test-threads=1
+cargo test --locked --no-default-features --features alloc --test native -- --ignored --test-threads=1
+cargo test --locked --all-features --test native --test device --test tap --test kernel -- --ignored --test-threads=1
 ```
 
 Android 测试应用通过系统对话框获取 VPN 授权，再将 `VpnService` 描述符交给 Rust 动态库，校验 IPv4 和 IPv6 的 UDP 回包，并确认释放描述符后 VPN 已关闭。模拟器在 SELinux 强制模式下以普通应用身份运行该测试。Android 15 的 x86-64 镜像通过系统的原生桥转译 ARM64 动态库。特权 TUN 和 TAP 测试在独立网络命名空间中运行，覆盖静态链接 Bionic 的 32 位程序。 [测试应用](https://github.com/blueokanna/fastun/blob/main/tests/nostd/android/Main.java) · [Rust 动态库](https://github.com/blueokanna/fastun/blob/main/tests/nostd/src/vpn.rs) · [模拟器脚本](https://github.com/blueokanna/fastun/blob/main/.github/scripts/android.sh)
 
 在 Windows 上，将 `FASTUN_WINTUN` 设为 DLL 的绝对路径，选择 `--test windows`。各平台的驱动版本、构建检查与测试命令见 CI。 [CI 配置](https://github.com/blueokanna/fastun/blob/main/.github/workflows/ci.yml)
 
-使用 `cargo build --release -p fastun-bench` 构建测量工具。启动 `fastun-reflect pass` 或 `fastun-reflect split`，运行 `fastun-load serve 10.80.0.1`，再向 `10.80.0.2` 发起 `up`、`down`、`udp` 或 `echo` 测试。记录内核版本、CPU、MTU、队列数、报文大小及协商后的卸载能力，便于复测。
-
 ## 发布
 
-`cargo package --locked -p fastun` 会构建并验证发布包。标签必须与工作区版本一致，例如 `v0.1.0`。发布作业确认对应提交在 `main` 上通过 CI 后上传 `fastun`。
+`cargo package --list --locked` 可查看发布包文件。`cargo package --locked` 会构建并验证唯一的发布包 `fastun`。标签必须匹配根清单的 `[package].version`，例如 `v0.1.0`。发布作业确认对应提交在 `main` 上通过 CI 后上传。
 
 首次上传时，从 GitHub 的 `crates-io` 环境读取 `CRATES_IO_BOOTSTRAP_TOKEN`。该令牌需要新建 crate 的发布权限。后续发布使用 Trusted Publishing，在 crates.io 为 `fastun` 配置 `publish.yml` 工作流和 `crates-io` 环境。首发完成后，可删除 GitHub secret 并撤销令牌。 [发布工作流](https://github.com/blueokanna/fastun/blob/main/.github/workflows/publish.yml) · [Trusted Publishing 文档](https://crates.io/docs/trusted-publishing/)
 
 ## 许可证
 
-Fastun 采用 Apache License 2.0。发布包包含报文处理模块的原始源码声明。 [许可证](LICENSE) · [原始声明](THIRD-PARTY-NOTICES)
+Fastun 采用 Apache License 2.0。发布包包含报文处理模块的原始源码声明。 [许可证](LICENSE)

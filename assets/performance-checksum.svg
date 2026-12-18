@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 483" role="img" aria-labelledby="checksum-title checksum-desc">
+  <title id="checksum-title">IPv4 and IPv6 checksum cost</title>
+  <desc id="checksum-desc">Paired bars compare baseline and optimized Windows builds. IPv4 and IPv6 pseudo-header time fell by 57.35 and 53.93 percent. UDP checksum time with 64-byte buffers fell by 20.88 and 17.20 percent.</desc>
+  <defs>
+    <linearGradient id="surface" x2="1" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#162943"/>
+      <stop offset="1" stop-color="#0d1726"/>
+    </linearGradient>
+  </defs>
+  <style>
+    text { fill: #f4f8ff; font-family: system-ui, 'Segoe UI', sans-serif }
+    .title { font-size: 33px; font-weight: 700; letter-spacing: -0.6px }
+    .subtitle { font-size: 16px; fill: #b6c8df }
+    .section { font-size: 19px; font-weight: 700 }
+    .label { font-size: 15px; font-weight: 600 }
+    .number { font: 14px ui-monospace, Consolas, monospace; font-variant-numeric: tabular-nums }
+    .scale { font-size: 13px; fill: #b6c8df }
+    .legend { font-size: 14px; fill: #d4e3f6 }
+    .delta { font: 600 14px ui-monospace, Consolas, monospace }
+  </style>
+  <rect x="1" y="1" width="958" height="481" rx="23" fill="url(#surface)" stroke="#30445d"/>
+  <path d="M32 19h34" stroke="#42e7bd" stroke-width="3" stroke-linecap="round"/>
+  <text class="title" x="32" y="64">IPv4 and IPv6 checksum cost</text>
+  <text class="subtitle" x="32" y="91">Median ns per calculation &#183; lower is better</text>
+  <rect x="692" y="78" width="14" height="11" rx="3" fill="#91a2bb"/>
+  <text class="legend" x="714" y="89">Baseline</text>
+  <rect x="799" y="78" width="14" height="11" rx="3" fill="#42e7bd"/>
+  <text class="legend" x="821" y="89">Optimized</text>
+  <rect x="32" y="116" width="896" height="287" rx="14" fill="#142337" stroke="#30445d"/>
+  <text class="scale" x="52" y="148">Checksum workload</text>
+  <text class="scale" x="902" y="148" text-anchor="end">Change</text>
+  <path d="M243 160L243 365" stroke="#30445d"/>
+  <text class="scale" x="243" y="387" text-anchor="middle">0</text>
+  <path d="M366.5 160L366.5 365" stroke="#30445d"/>
+  <text class="scale" x="366.5" y="387" text-anchor="middle">3</text>
+  <path d="M490 160L490 365" stroke="#30445d"/>
+  <text class="scale" x="490" y="387" text-anchor="middle">6</text>
+  <path d="M613.5 160L613.5 365" stroke="#30445d"/>
+  <text class="scale" x="613.5" y="387" text-anchor="middle">9</text>
+  <path d="M737 160L737 365" stroke="#30445d"/>
+  <text class="scale" x="737" y="387" text-anchor="middle">12</text>
+  <text class="label" x="52" y="183">IPv4 pseudo-header</text>
+  <rect x="243" y="170" width="173.02" height="11" rx="3" fill="#91a2bb"/>
+  <text class="number" x="811" y="181" text-anchor="end">4.2030</text>
+  <rect x="243" y="187" width="73.79" height="11" rx="3" fill="#42e7bd"/>
+  <text class="number" x="811" y="198" text-anchor="end">1.7926</text>
+  <text class="delta" x="902" y="186" text-anchor="end" style="fill:#70edc7">&#8722;57.35%</text>
+  <text class="label" x="52" y="235">IPv6 pseudo-header</text>
+  <rect x="243" y="222" width="290.45" height="11" rx="3" fill="#91a2bb"/>
+  <text class="number" x="811" y="233" text-anchor="end">7.0555</text>
+  <rect x="243" y="239" width="133.82" height="11" rx="3" fill="#42e7bd"/>
+  <text class="number" x="811" y="250" text-anchor="end">3.2508</text>
+  <text class="delta" x="902" y="238" text-anchor="end" style="fill:#70edc7">&#8722;53.93%</text>
+  <text class="label" x="52" y="287">IPv4 UDP &#183; 64 bytes</text>
+  <rect x="243" y="274" width="408.49" height="11" rx="3" fill="#91a2bb"/>
+  <text class="number" x="811" y="285" text-anchor="end">9.9229</text>
+  <rect x="243" y="291" width="323.2" height="11" rx="3" fill="#42e7bd"/>
+  <text class="number" x="811" y="302" text-anchor="end">7.8509</text>
+  <text class="delta" x="902" y="290" text-anchor="end" style="fill:#70edc7">&#8722;20.88%</text>
+  <text class="label" x="52" y="339">IPv6 UDP &#183; 64 bytes</text>
+  <rect x="243" y="326" width="476.49" height="11" rx="3" fill="#91a2bb"/>
+  <text class="number" x="811" y="337" text-anchor="end">11.5746</text>
+  <rect x="243" y="343" width="394.54" height="11" rx="3" fill="#42e7bd"/>
+  <text class="number" x="811" y="354" text-anchor="end">9.5839</text>
+  <text class="delta" x="902" y="342" text-anchor="end" style="fill:#70edc7">&#8722;17.20%</text>
+  <text class="subtitle" x="32" y="435">Windows x86-64 &#183; Intel Core i7-11850H &#183; fastun with default features disabled</text>
+  <text class="scale" x="32" y="460">24 samples per case and build &#183; 12 million timed calculations per sample</text>
+</svg>

@@ -6,6 +6,35 @@
 
 Linux and Android support synchronous device I/O with `no_std` and `alloc`. The `fastun::wire` module provides the framing, checksum and transmit planning used by the device layer. It also runs without a heap.
 
+[crates.io](https://crates.io/crates/fastun) · [API documentation](https://docs.rs/fastun)
+
+## Quick start
+
+```toml
+[dependencies]
+fastun = "0.1"
+```
+
+On Linux, run this with permission to create a TUN interface. Send IP traffic to another address in `10.80.0.0/24` to read a packet from the queue.
+
+```rust
+use fastun::Tun;
+
+fn main() -> std::io::Result<()> {
+    let (_device, mut queues) = Tun::builder()
+        .address("10.80.0.1/24".parse().expect("valid prefix"))
+        .mtu(1500)
+        .build()?;
+    let (mut reader, _writer) = queues.pop().expect("one queue").split()?;
+    let mut packet = [0; 1500];
+    let len = reader.blocking_recv_packet(&mut packet)?;
+    println!("Read {len} bytes from TUN");
+    Ok(())
+}
+```
+
+Use TUN for IP packets and TAP when the application needs Ethernet headers. Choose the borrowed-batch API below when forwarding offload metadata through a device queue.
+
 ## Choosing a build
 
 | Configuration for `fastun` | Available APIs |
@@ -35,7 +64,8 @@ A standalone `no_std` application provides a global allocator and a panic handle
 
 ```sh
 rustup toolchain install nightly-2026-11-08 --profile minimal --component rust-src
-cargo +nightly-2026-11-08 build --locked --manifest-path tests/nostd/Cargo.toml \
+nostd=$(bash .github/scripts/prepare-fixture.sh nostd)
+cargo +nightly-2026-11-08 build --locked --manifest-path "$nostd/Cargo.toml" \
   -Zbuild-std=core,alloc --target x86_64-unknown-linux-gnu --release
 ```
 
@@ -93,38 +123,73 @@ For an Android app, request VPN consent with `VpnService.prepare`, then configur
 
 On Linux, `Uring::Auto` falls back to direct system calls when fixed-buffer I/O is unavailable. `Uring::Required` reports setup and registration failures. An indeterminate submission disables the ring and returns an error. Small batches may use direct system calls in either mode.
 
-## Verification
+## Performance
 
-Run these checks from the workspace root with the `thumbv6m-none-eabi` target installed.
+### Linux TUN and transmit planning
+
+![Linux benchmark comparing two fastun builds across packet sizes, batch sizes and TUN directions](assets/performance-linux.svg)
+
+In the historical Linux tests, planning batches of 32 or 128 IP packets cost **90.5–92.5% less per packet** after optimization. Time per 1,500-byte packet through TUN and a UDP socket fell by up to **22.2%** and rose by up to **5.2%**, depending on direction and batch size. Offloads were disabled for both builds.
+
+### IPv4 and IPv6 checksums
+
+![Windows benchmark comparing baseline and optimized IPv4 and IPv6 pseudo-header and UDP checksum costs](assets/performance-checksum.svg)
+
+The historical Windows tests measured **53.93–57.35% less time** for pseudo-header sums and **17.20–20.88% less time** for UDP checksums with a 64-byte buffer. Both charts compare Fastun builds using the median of 24 samples per case and build. [Method, raw samples and benchmark source](assets/benchmarks/README.md)
+
+### Measure TCP and UDP on your host
+
+From a checkout, build the two examples. Run the reflector and traffic server in separate terminals on a test host. Once the reflector prints `ready`, start the clients in a third terminal.
 
 ```sh
-cargo test --locked --workspace --all-features
-cargo test --locked -p fastun --no-default-features
-cargo check --locked -p fastun --no-default-features --features alloc
-cargo check --locked -p fastun --no-default-features --target thumbv6m-none-eabi
-cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-cargo check --locked --manifest-path fuzz/Cargo.toml
+cargo build --locked --release --examples --features tokio
+
+# Terminal 1 on a Linux test host with TUN privileges
+sudo target/release/examples/fastun-reflect pass --offload on
+
+# Terminal 2
+target/release/examples/fastun-load serve 10.80.0.1
+
+# Terminal 3
+target/release/examples/fastun-load up 10.80.0.2 10
+target/release/examples/fastun-load down 10.80.0.2 10
+target/release/examples/fastun-load udp 10.80.0.2 10 1200
+target/release/examples/fastun-load echo 10.80.0.2 200
+```
+
+`up` and `down` measure TCP upload and download in Gbit/s, `udp` measures received datagrams per second, and `echo` reports round-trip samples in milliseconds. For a forwarding-mode comparison, repeat with `split` and keep the other settings constant. Record the kernel, CPU, MTU, queue count, packet sizes and negotiated offloads.
+
+## Verification
+
+Run these commands from the repository root with the `thumbv6m-none-eabi` target installed. The fixture script prepares an independent test package in the system temporary directory.
+
+```sh
+cargo test --locked --all-features
+cargo test --locked --no-default-features
+cargo check --locked --no-default-features --features alloc
+cargo check --locked --no-default-features --target thumbv6m-none-eabi
+cargo clippy --locked --all-targets --all-features -- -D warnings
+fuzz=$(bash .github/scripts/prepare-fixture.sh fuzz)
+cargo check --locked --manifest-path "$fuzz/Cargo.toml"
 ```
 
 The ignored suites create interfaces and modify routes. Run them serially on a dedicated host or VM with the required privileges. On Linux, CI uses a private network namespace with IPv4 and IPv6 forwarding enabled and a private sysfs mount for interface statistics. Install `iproute2` to run the Linux suites.
 
 ```sh
-cargo test --locked -p fastun --no-default-features --features alloc --test native -- --ignored --test-threads=1
-cargo test --locked -p fastun --all-features --test native --test device --test tap --test kernel -- --ignored --test-threads=1
+cargo test --locked --no-default-features --features alloc --test native -- --ignored --test-threads=1
+cargo test --locked --all-features --test native --test device --test tap --test kernel -- --ignored --test-threads=1
 ```
 
 The Android test app requests authorization through the system VPN dialog, passes a `VpnService` descriptor to the Rust library, verifies IPv4 and IPv6 UDP replies and waits for the VPN to close. The emulator runs the app under its own UID with SELinux enforcing. The Android 15 x86-64 image runs ARM64 app libraries through its native bridge. Privileged TUN and TAP tests run in a private network namespace, including 32-bit tests linked with static Bionic. [Test app](https://github.com/blueokanna/fastun/blob/main/tests/nostd/android/Main.java) · [Rust library](https://github.com/blueokanna/fastun/blob/main/tests/nostd/src/vpn.rs) · [Emulator script](https://github.com/blueokanna/fastun/blob/main/.github/scripts/android.sh)
 
 On Windows, set `FASTUN_WINTUN` to the absolute DLL path and select `--test windows`. See CI for the driver versions and test commands. [CI workflow](https://github.com/blueokanna/fastun/blob/main/.github/workflows/ci.yml)
 
-For throughput and latency measurements, build `cargo build --release -p fastun-bench`. Start `fastun-reflect pass` or `fastun-reflect split`, run `fastun-load serve 10.80.0.1` and direct `up`, `down`, `udp` or `echo` to `10.80.0.2`. Record the kernel, CPU, MTU, queue count, packet sizes and negotiated offloads with each result.
-
 ## Publishing
 
-`cargo package --locked -p fastun` builds and verifies the archive. A tag matching the workspace version, such as `v0.1.0`, publishes `fastun` after CI passes on that commit on `main`.
+Use `cargo package --list --locked` to inspect the archive contents and `cargo package --locked` to build and verify the `fastun` package. Tag the version from `[package].version` in the root manifest, for example `v0.1.0`. The release workflow publishes the crate after CI passes on the tagged `main` commit.
 
 The first upload uses the `CRATES_IO_BOOTSTRAP_TOKEN` secret in the `crates-io` GitHub environment. Give the token permission to publish new crates. For later versions, configure Trusted Publishing for `fastun` with the workflow `publish.yml` and the environment `crates-io`. Remove the bootstrap secret and revoke the token after the first upload. [Release workflow](https://github.com/blueokanna/fastun/blob/main/.github/workflows/publish.yml) · [Trusted Publishing documentation](https://crates.io/docs/trusted-publishing/)
 
 ## License
 
-Fastun is licensed under the Apache License 2.0. The package includes the original source notice for the packet engine. [License](LICENSE) · [Original notice](THIRD-PARTY-NOTICES)
+Fastun is licensed under the Apache License 2.0. The package includes the original source notice for the packet engine. [License](LICENSE)

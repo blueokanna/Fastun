@@ -1,6 +1,3 @@
-[workspace]
-resolver = "3"
-
 [package]
 name = "fastun-nostd-test"
 version = "0.0.0"
@@ -15,5 +12,5 @@ panic = "abort"
 panic = "abort"
 
 [dependencies]
-fastun = { path = "../..", default-features = false, features = ["alloc"] }
+fastun = { path = "@FASTUN_ROOT@", default-features = false, features = ["alloc"] }
 libc = { version = "0.2.191", default-features = false }

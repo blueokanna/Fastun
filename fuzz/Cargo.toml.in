@@ -13,10 +13,8 @@ cargo-fuzz = true
 
 [dependencies]
 arbitrary = { version = "1", features = ["derive"] }
-fastun = { path = "..", version = "0.1.0", default-features = false, features = ["wire-alloc"] }
+fastun = { path = "@FASTUN_ROOT@", default-features = false, features = ["wire-alloc"] }
 libfuzzer-sys = "0.4"
-
-[workspace]
 
 [[bin]]
 name = "checksum"

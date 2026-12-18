@@ -72,7 +72,6 @@ impl Loan {
     pub fn new(raw: &mut [u8], decoded: Decoded, block: Option<&Arc<Block>>) -> Loan {
         let frame = &mut raw[decoded.start..decoded.start + decoded.len];
         let data = NonNull::from(frame).cast();
-        // The pointer of the `Arc` itself, which reaches its counts, as `Arc::from_raw` needs.
         let block = block.map(|block| {
             NonNull::new(Arc::as_ptr(block).cast_mut()).expect("an Arc is never null")
         });
@@ -92,7 +91,6 @@ impl Loan {
     /// The source that lent the frame has not read again since, nor been told that the frame
     /// is done with, and no other reference to the bytes is alive.
     unsafe fn bytes<'a>(&mut self) -> &'a mut [u8] {
-        // SAFETY: the source keeps `len` bytes at `data` valid and to the reader alone.
         unsafe { core::slice::from_raw_parts_mut(self.data.as_ptr(), self.len) }
     }
 }
@@ -1041,8 +1039,6 @@ impl OwnedFrame {
     pub fn data_mut(&mut self) -> &mut [u8] {
         match &mut self.bytes {
             OwnedBytes::Copied(bytes) => bytes,
-            // SAFETY: this frame owns the only loan of the checked range. The reader
-            // replaces its slot before writing to a block with an outstanding owner.
             OwnedBytes::Pooled { block, range } => unsafe {
                 core::slice::from_raw_parts_mut(
                     block.start().as_ptr().add(range.start),

@@ -1,40 +1,89 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 298" role="img" aria-labelledby="title desc">
-  <title id="title">fastun feature boundaries</title>
-  <desc id="desc">The packet core uses fixed storage. The alloc feature adds growable buffers and synchronous devices on Linux and Android. The std feature enables the other backends and async APIs.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="566" viewBox="0 0 960 566" role="img" aria-labelledby="title desc">
+  <title id="title">Fastun feature architecture</title>
+  <desc id="desc">Four additive Cargo configurations: no features provides the portable wire core with fixed storage; wire-alloc adds a growable planner; alloc adds synchronous TUN/TAP on Linux and Android; and the default std enables all supported host backends and async APIs. The optional tokio and async-io readiness adapters, bytes and futures integrations, and 64-bit Linux uring backend require std. The futures feature also enables bytes.</desc>
+  <defs>
+    <linearGradient id="background" x2="1" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#15243a"/>
+      <stop offset=".65" stop-color="#0d1726"/>
+    </linearGradient>
+  </defs>
   <style>
-    .label { fill: #9bb5c8; font: 600 16px ui-monospace, Consolas, monospace }
-    .title { fill: #f1f8fc; font: 700 26px system-ui, sans-serif }
-    .body { fill: #c0d6e3; font: 16px system-ui, sans-serif }
-    .tag { fill: #7ee8ba; font: 600 15px ui-monospace, Consolas, monospace }
+    text { font-family: system-ui, 'Segoe UI', sans-serif }
+    .heading { fill: #f1f6ff; font-size: 34px; font-weight: 700 }
+    .section { fill: #f1f6ff; font-size: 20px; font-weight: 650 }
+    .name { fill: #f1f6ff; font-size: 18px; font-weight: 650 }
+    .body { fill: #bdcde1; font-size: 16px }
+    .feature { fill: #9ec5ff; font: 600 16px ui-monospace, Consolas, monospace }
+    .default { fill: #42e7bd; font-size: 15px; font-weight: 650 }
+    .panel { fill: #142337; stroke: #2b405a }
+    .row { fill: #182c44; stroke: #304d6c }
   </style>
-  <rect width="960" height="298" rx="20" fill="#101c28"/>
-  <text class="title" x="30" y="49">fastun</text>
-  <text class="label" x="930" y="48" text-anchor="end">Cargo features</text>
-  <g fill="#172b3a" stroke="#3a586d">
-    <rect x="30" y="80" width="278" height="188" rx="12"/>
-    <rect x="341" y="80" width="278" height="188" rx="12"/>
-    <rect x="652" y="80" width="278" height="188" rx="12"/>
+
+  <rect width="960" height="566" rx="24" fill="url(#background)"/>
+  <rect x=".5" y=".5" width="959" height="565" rx="23.5" fill="none" stroke="#293d55"/>
+  <text class="heading" x="36" y="60">Fastun feature architecture</text>
+  <text class="body" x="36" y="90">The wire core is always available. Each configuration adds to the row above it.</text>
+  <path d="M36 111H924" stroke="#2b405a"/>
+
+  <g>
+    <rect class="panel" x="36" y="132" width="554" height="398" rx="16"/>
+    <text class="section" x="58" y="165">Cargo configurations</text>
+    <path d="M61 218V475" stroke="#436481" stroke-width="2"/>
+    <path d="m57 256 4 4 4-4m-8 86 4 4 4-4m-8 86 4 4 4-4" fill="none" stroke="#79adff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+    <g fill="#142337" stroke="#79adff" stroke-width="2">
+      <circle cx="61" cy="218" r="5"/>
+      <circle cx="61" cy="304" r="5"/>
+      <circle cx="61" cy="390" r="5"/>
+      <circle cx="61" cy="476" r="5" fill="#42e7bd" stroke="#42e7bd"/>
+    </g>
+
+    <g>
+      <rect class="row" x="79" y="180" width="489" height="76" rx="10"/>
+      <text class="feature" x="97" y="205">No features</text>
+      <text class="name" x="234" y="205">Portable wire core</text>
+      <text class="body" x="97" y="229">Framing, checksums, segmentation and coalescing</text>
+      <text class="body" x="97" y="248">Fixed-capacity planning with PlanStorage</text>
+    </g>
+    <g>
+      <rect class="row" x="79" y="266" width="489" height="76" rx="10"/>
+      <text class="feature" x="97" y="291">wire-alloc</text>
+      <text class="name" x="234" y="291">Heap-backed planning</text>
+      <text class="body" x="97" y="321">Growable wire::Plan and wire::gather</text>
+    </g>
+    <g>
+      <rect class="row" x="79" y="352" width="489" height="76" rx="10"/>
+      <text class="feature" x="97" y="377">alloc</text>
+      <text class="name" x="234" y="377">Linux and Android TUN/TAP</text>
+      <text class="body" x="97" y="401">Interface configuration and device queues</text>
+      <text class="body" x="97" y="420">Blocking calls and nonblocking attempts</text>
+    </g>
+    <g>
+      <rect x="79" y="438" width="489" height="76" rx="10" fill="#173339" stroke="#3d7f77"/>
+      <text class="feature" x="97" y="463" style="fill: #42e7bd">std</text>
+      <text class="name" x="234" y="463">All supported host backends</text>
+      <text class="body" x="97" y="493">Standard I/O types, async and poll APIs</text>
+      <rect x="473" y="475" width="78" height="26" rx="13" fill="#164942"/>
+      <text class="default" x="512" y="493" text-anchor="middle">Default</text>
+    </g>
   </g>
-  <path d="M308 174h33m278 0h33" stroke="#7ee8ba" stroke-width="2"/>
-  <g class="tag">
-    <text x="48" y="111">no_std · core</text>
-    <text x="359" y="111">no_std + alloc</text>
-    <text x="670" y="111">std · default</text>
-  </g>
-  <g class="title">
-    <text x="48" y="149">Packet core</text>
-    <text x="359" y="149">Buffers and I/O</text>
-    <text x="670" y="149">Host backends</text>
-  </g>
-  <g class="body">
-    <text x="48" y="192">Framing and checksums</text>
-    <text x="48" y="216">Segmentation and coalescing</text>
-    <text x="48" y="240">Fixed storage · PlanStorage</text>
-    <text x="359" y="192">Reusable buffers · Plan</text>
-    <text x="359" y="216">Linux and Android TUN/TAP</text>
-    <text x="359" y="240">Blocking and nonblocking I/O</text>
-    <text x="670" y="192">All supported systems</text>
-    <text x="670" y="216">Standard I/O types</text>
-    <text x="670" y="240">Async and polling APIs</text>
+
+  <g>
+    <rect class="panel" x="612" y="132" width="312" height="398" rx="16"/>
+    <text class="section" x="634" y="165">Optional features</text>
+    <text class="body" x="634" y="190">Opt in on top of std.</text>
+    <path d="M634 208H902M634 304H902M634 418H902" stroke="#304963"/>
+
+    <text class="feature" x="634" y="237">tokio / async-io</text>
+    <text class="body" x="634" y="263">Unix readiness adapters</text>
+    <text class="body" x="634" y="285">Tokio needs a runtime with I/O.</text>
+
+    <text class="feature" x="634" y="333">bytes / futures</text>
+    <text class="body" x="634" y="359">OwnedFrame to Bytes conversion</text>
+    <text class="body" x="634" y="381">futures includes bytes and adds</text>
+    <text class="body" x="634" y="402">PacketStream and PacketSink.</text>
+
+    <text class="feature" x="634" y="448">uring</text>
+    <text class="body" x="634" y="474">Registered-buffer I/O</text>
+    <text class="body" x="634" y="496">64-bit Linux 6.4+</text>
   </g>
 </svg>

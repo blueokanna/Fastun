@@ -37,11 +37,9 @@ pub(crate) fn now() -> Result<Instant> {
     #[cfg(not(feature = "std"))]
     {
         let mut time = core::mem::MaybeUninit::uninit();
-        // SAFETY: on success clock_gettime initializes a complete timespec.
         if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, time.as_mut_ptr()) } != 0 {
             return Err(Error::last_os_error());
         }
-        // SAFETY: the call succeeded and monotonic times are nonnegative.
         let time = unsafe { time.assume_init() };
         Ok(Instant::new(time.tv_sec as u64, time.tv_nsec as u32))
     }

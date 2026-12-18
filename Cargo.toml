@@ -1,26 +1,14 @@
-[workspace]
-resolver = "3"
-members = ["bench"]
-
-[workspace.package]
+[package]
+name = "fastun"
 version = "0.1.0"
 authors = ["blueokanna"]
 edition = "2024"
 rust-version = "1.88"
+description = "TUN/TAP queues with batched I/O, segmentation offload and no_std support on Linux and Android"
 license = "Apache-2.0"
 repository = "https://github.com/blueokanna/fastun"
-
-[package]
-name = "fastun"
-version.workspace = true
-authors.workspace = true
-edition.workspace = true
-rust-version.workspace = true
-description = "TUN/TAP queues with batched I/O, segmentation offload and no_std support on Linux and Android"
-license.workspace = true
-repository.workspace = true
 readme = "README.md"
-exclude = ["/.github"]
+exclude = ["/.github", "/fuzz", "/tests/nostd"]
 keywords = ["tun", "tap", "network", "wintun", "utun"]
 categories = ["network-programming", "asynchronous", "os"]
 
@@ -70,10 +58,14 @@ windows-sys = { version = "0.101", optional = true, features = [
 [dev-dependencies]
 futures-util = { version = "0.3.34", features = ["sink"] }
 proptest = "1.12"
-tokio = { version = "1.54", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1.54", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 async-io = "2.6"
+
+[[example]]
+name = "fastun-reflect"
+required-features = ["tokio"]
 
 [[test]]
 name = "device"
@@ -94,9 +86,6 @@ required-features = ["tokio", "bytes"]
 [package.metadata.docs.rs]
 all-features = true
 
-[lints]
-workspace = true
-
-[workspace.lints.rust]
+[lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 missing_docs = "warn"
