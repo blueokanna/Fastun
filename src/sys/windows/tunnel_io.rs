@@ -13,7 +13,7 @@ use windows_sys::Win32::Foundation::{
 
 use super::tunnel::{Session, Tun};
 use super::wait::{Keep, Signal, Timer, Watch, signalled, wait};
-use crate::io::{Filled, Loan, ReaderStats, Wait, WriterStats};
+use crate::io::{Filled, Loan, Loans, ReaderStats, Wait, WriterStats};
 
 /// The largest packet Wintun moves.
 const MAX_PACKET: usize = 0xffff;
@@ -126,7 +126,7 @@ impl Wait for Source {
 // again, in `release` for the frames it covers, and when the source is dropped.
 unsafe impl crate::io::Source for Source {
     /// Takes the packets in the ring, up to the capacity, without copying them.
-    fn fill(&mut self, frames: &mut Vec<Loan>, stats: &mut ReaderStats) -> Filled {
+    fn fill(&mut self, frames: &mut Loans<'_>, stats: &mut ReaderStats) -> Filled {
         self.give_back(self.held.0.len());
         self.held.0.clear();
         self.given_back = 0;

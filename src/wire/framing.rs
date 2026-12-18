@@ -145,7 +145,21 @@ impl Framing {
     /// for something the device never agreed to hand over. A VLAN tag that an OpenBSD device
     /// took off the frame goes back in, and fields the device left unfinished for the cut are
     /// put right in place.
+    #[inline]
     pub fn decode(&self, raw: &mut [u8]) -> Option<Decoded> {
+        if self.prefix == Prefix::None {
+            return (!raw.is_empty()).then_some(Decoded {
+                start: 0,
+                len: raw.len(),
+                link: 0,
+                checksum: Checksum::Unverified,
+                gso: None,
+            });
+        }
+        self.decode_prefixed(raw)
+    }
+
+    fn decode_prefixed(&self, raw: &mut [u8]) -> Option<Decoded> {
         self.prefix.validate().ok()?;
         let head = self.prefix.len();
         if raw.len() <= head {

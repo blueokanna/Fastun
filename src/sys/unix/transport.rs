@@ -11,7 +11,7 @@ use crate::wire::{Takes, Writes};
 
 use super::{Port, Queue, Signal};
 use crate::block::{Block, Pool};
-use crate::io::{Filled, Loan, ReaderStats, Wait, WriterStats};
+use crate::io::{Filled, Loan, Loans, ReaderStats, Wait, WriterStats};
 
 /// The room for one frame: the largest IPv6 packet of 65,535 bytes of payload and its header,
 /// behind the longest prefix, rounded to a cache line.
@@ -21,63 +21,69 @@ const INITIAL_SLOTS: usize = 8;
 /// The slots of a reader: a block for each frame of a batch. A frame that was taken out of its
 /// batch keeps its block, and the slot gets another before it is read into again.
 pub struct Slots {
-    blocks: Vec<Option<Arc<Block>>>,
-    /// The slots whose frames were lent since their blocks were last known to be held alone.
-    lent: Vec<bool>,
+    slots: Vec<Slot>,
     pool: Arc<Pool>,
+}
+
+#[derive(Default)]
+struct Slot {
+    block: Option<Arc<Block>>,
+    filled: bool,
 }
 
 impl Slots {
     /// `count` slots.
     pub fn new(count: usize) -> io::Result<Slots> {
         let (pool, initial) = Pool::new(SLOT, count.min(INITIAL_SLOTS))?;
-        let mut blocks = Vec::new();
-        let mut lent = Vec::new();
-        blocks.try_reserve_exact(count).map_err(io::reserve_error)?;
-        lent.try_reserve_exact(count).map_err(io::reserve_error)?;
-        blocks.extend(initial.into_iter().map(Some));
-        blocks.resize_with(count, || None);
-        lent.resize(count, false);
-        Ok(Slots { blocks, lent, pool })
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(count).map_err(io::reserve_error)?;
+        slots.extend(initial.into_iter().map(|block| Slot {
+            block: Some(block),
+            filled: false,
+        }));
+        slots.resize_with(count, Slot::default);
+        Ok(Slots { slots, pool })
     }
 
     /// The room of slot `index`, for the device to fill.
+    #[cfg(any(target_vendor = "apple", test))]
     pub fn room(&mut self, index: usize) -> io::Result<&mut [u8]> {
-        let slot = &mut self.blocks[index];
-        if self.lent[index] {
-            if slot.as_mut().and_then(Arc::get_mut).is_none() {
-                *slot = None;
-            }
-            self.lent[index] = false;
-        }
-        let block = match slot {
-            Some(block) => block,
-            None => slot.insert(self.pool.block()?),
-        };
-        // SAFETY: no frame was lent from the block since it was found to be held alone, so
-        // nothing else refers to its memory.
+        let block = self.slots[index].prepare(&self.pool)?;
+        // SAFETY: the slot is the only owner of the block, so nothing else refers to its bytes.
         Ok(unsafe { core::slice::from_raw_parts_mut(block.start().as_ptr(), block.len()) })
     }
 
     /// The first `len` bytes of slot `index`, which the device filled since the slot's room was
     /// asked for, as what a read found.
+    #[cfg(any(target_vendor = "apple", test))]
     pub fn filled(&mut self, index: usize, len: usize) -> Found<'_> {
+        let slot = &mut self.slots[index];
         assert!(
-            !self.lent[index],
+            !slot.filled,
             "a slot is filled once before its room is asked for again"
         );
-        self.lent[index] = true;
-        let block = self.blocks[index]
+        let block = slot
+            .block
             .as_ref()
             .expect("the slot was prepared for reading");
+        slot.filled = true;
         // SAFETY: as in `room`; the bytes are lent until the slot's room is asked for again.
-        let bytes = unsafe {
-            core::slice::from_raw_parts_mut(block.start().as_ptr(), len.min(block.len()))
-        };
-        Found {
-            bytes,
-            block: Some(block),
+        unsafe { Found::pooled(block, len.min(block.len())) }
+    }
+}
+
+impl Slot {
+    fn prepare(&mut self, pool: &Arc<Pool>) -> io::Result<&Arc<Block>> {
+        if self
+            .block
+            .as_mut()
+            .is_none_or(|block| !Block::can_reuse(block))
+        {
+            self.block = None;
+            self.block = Some(pool.block()?);
         }
+        self.filled = false;
+        Ok(self.block.as_ref().expect("the slot has a writable block"))
     }
 }
 
@@ -86,6 +92,18 @@ pub struct Found<'a> {
     pub bytes: &'a mut [u8],
     /// The block the bytes lie in, if no other frame lies there.
     pub block: Option<&'a Arc<Block>>,
+}
+
+impl<'a> Found<'a> {
+    /// The block is exclusive to this slot, the range was filled, and no other loan covers it.
+    unsafe fn pooled(block: &'a Arc<Block>, len: usize) -> Self {
+        // SAFETY: the caller guarantees the initialized range is exclusively accessible.
+        let bytes = unsafe { core::slice::from_raw_parts_mut(block.start().as_ptr(), len) };
+        Self {
+            bytes,
+            block: Some(block),
+        }
+    }
 }
 
 /// A batch stops growing at this many bytes, so its first frame is written again while it is
@@ -177,7 +195,7 @@ impl<T: Facts, R: Read> Wait for Source<T, R> {
 // of reading owns; the source writes to either only when it fills, and to a slot's block only
 // while no frame that was taken out of a batch holds the block.
 unsafe impl<T: Facts, R: Read> crate::io::Source for Source<T, R> {
-    fn fill(&mut self, frames: &mut Vec<Loan>, stats: &mut ReaderStats) -> Filled {
+    fn fill(&mut self, frames: &mut Loans<'_>, stats: &mut ReaderStats) -> Filled {
         let framing = self.tunnel.takes().framing;
         let mut malformed = 0;
         let filled = self.reads.read(
@@ -271,33 +289,38 @@ pub(crate) fn read_each(
     stats: &mut ReaderStats,
     mut frame: impl FnMut(Found<'_>),
 ) -> (Filled, usize) {
-    let (mut slot, mut bytes) = (first, 0);
-    while slot < frames && bytes < BATCH_BYTES {
-        let room = match slots.room(slot) {
-            Ok(room) => room,
-            Err(error) => return (Filled::failed(error), slot - first),
+    let mut bytes = 0;
+    for (received, slot) in slots.slots[first..frames].iter_mut().enumerate() {
+        let block = match slot.prepare(&slots.pool) {
+            Ok(block) => block,
+            Err(error) => return (Filled::failed(error), received),
         };
-        // SAFETY: `room` is writable for its whole length.
-        let read = unsafe { libc::read(fd, room.as_mut_ptr().cast(), room.len()) };
-        stats.calls += 1;
-        if read > 0 {
-            frame(slots.filled(slot, read as usize));
-            bytes += read as usize;
-            slot += 1;
-            continue;
-        }
-        let error = if read == 0 {
-            nothing()
-        } else {
-            io::Error::last_os_error()
+        let len = loop {
+            // SAFETY: the slot has exclusive access to the block and its memory is writable.
+            let read = unsafe { libc::read(fd, block.start().as_ptr().cast(), block.len()) };
+            stats.calls += 1;
+            if read > 0 {
+                break read as usize;
+            }
+            if read == 0 {
+                return (Filled::failed(nothing()), received);
+            }
+            let error = io::Error::last_os_error();
+            match error.kind() {
+                ErrorKind::WouldBlock => return (Filled::dry(), received),
+                ErrorKind::Interrupted => continue,
+                _ => return (Filled::failed(error), received),
+            }
         };
-        match error.kind() {
-            ErrorKind::WouldBlock => return (Filled::dry(), slot - first),
-            ErrorKind::Interrupted => continue,
-            _ => return (Filled::failed(error), slot - first),
+        // SAFETY: the read initialized this many bytes, and no other frame uses the slot.
+        frame(unsafe { Found::pooled(block, len) });
+        slot.filled = true;
+        bytes += len;
+        if bytes >= BATCH_BYTES {
+            return (Filled::more(), received + 1);
         }
     }
-    (Filled::more(), slot - first)
+    (Filled::more(), frames - first)
 }
 
 /// A read that came back with nothing: these devices hand over whole frames or fail.
@@ -355,6 +378,13 @@ impl IoVecs {
         index: usize,
         stats: &mut WriterStats,
     ) -> io::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Some(frame) = list.contiguous(index) {
+            stats.calls += 1;
+            // SAFETY: the slice keeps the entire frame readable through the call.
+            let written = retry(|| unsafe { libc::write(fd, frame.as_ptr().cast(), frame.len()) });
+            return frame_written(written?, frame.len());
+        }
         // Most frames have one piece or a prefix followed by a few payload slices.
         const INLINE: usize = 8;
         let mut inline = [const { core::mem::MaybeUninit::<libc::iovec>::uninit() }; INLINE];
@@ -394,9 +424,7 @@ impl IoVecs {
             stats.calls += 1;
             #[cfg(any(target_os = "linux", target_os = "android"))]
             if count == 1 {
-                // SAFETY: the first entry was initialized and the list keeps its slice alive.
                 let entry = unsafe { inline[0].assume_init_ref() };
-                // SAFETY: the entry describes one readable frame for the duration of the call.
                 return retry(|| unsafe { libc::write(fd, entry.iov_base, entry.iov_len) });
             }
             let iov = if count <= INLINE {
@@ -404,14 +432,10 @@ impl IoVecs {
             } else {
                 self.0.as_ptr()
             };
-            // SAFETY: iov points to count initialized entries borrowed until writev returns.
             retry(|| unsafe { libc::writev(fd, iov, count as libc::c_int) })
         });
         self.clear();
-        if result? != size {
-            return Err(io::Error::new(ErrorKind::WriteZero, "short device write"));
-        }
-        Ok(())
+        frame_written(result?, size)
     }
 
     #[cfg(target_vendor = "apple")]
@@ -423,6 +447,14 @@ impl IoVecs {
     pub(crate) fn as_ptr(&self) -> *const libc::iovec {
         self.0.as_ptr()
     }
+}
+
+#[cfg(not(target_os = "ios"))]
+fn frame_written(written: usize, expected: usize) -> io::Result<()> {
+    if written != expected {
+        return Err(io::Error::new(ErrorKind::WriteZero, "short device write"));
+    }
+    Ok(())
 }
 
 fn vector(piece: &[u8]) -> libc::iovec {
@@ -518,6 +550,12 @@ pub(crate) fn gone(code: i32) -> bool {
 mod tests {
     use super::*;
 
+    fn detach(found: Found<'_>) -> Arc<Block> {
+        let block = found.block.unwrap();
+        let ptr = core::ptr::NonNull::new(Arc::as_ptr(block).cast_mut()).unwrap();
+        unsafe { Block::detach(ptr) }
+    }
+
     #[cfg(not(target_os = "ios"))]
     #[test]
     fn vectored_writes_reuse_the_buffer_across_frame_sizes() {
@@ -566,7 +604,7 @@ mod tests {
         sender.send(b"second").unwrap();
         let mut slots = Slots::new(2).unwrap();
         // Force a failed reservation for the second slot without exhausting system memory.
-        slots.blocks[1] = None;
+        slots.slots[1].block = None;
         let pool = core::mem::replace(&mut slots.pool, Pool::new(usize::MAX, 0).unwrap().0);
         let mut stats = ReaderStats::default();
         let mut packets = Vec::new();
@@ -644,10 +682,7 @@ mod tests {
         slots.room(0).unwrap()[..3].copy_from_slice(b"abc");
         let found = slots.filled(0, 3);
         assert_eq!(found.bytes, b"abc");
-        let taken = found
-            .block
-            .expect("a slot's frame lies in a block of its own")
-            .clone();
+        let taken = detach(found);
         let second = slots.room(0).unwrap().as_mut_ptr();
         assert_ne!(second, first);
         slots.room(0).unwrap().fill(0xff);
@@ -659,13 +694,19 @@ mod tests {
         assert!(slots.filled(0, 1).block.is_some());
         assert_eq!(slots.room(0).unwrap().as_mut_ptr(), second);
         drop(taken);
-        let other = slots
-            .filled(1, 1)
-            .block
-            .expect("a block of its own")
-            .clone();
+        slots.room(1).unwrap();
+        let other = detach(slots.filled(1, 1));
         assert_eq!(slots.room(1).unwrap().as_mut_ptr(), first);
         drop(other);
+    }
+
+    #[test]
+    fn a_detached_frame_dropped_on_another_thread_allows_slot_reuse() {
+        let mut slots = Slots::new(1).unwrap();
+        let start = slots.room(0).unwrap().as_mut_ptr();
+        let owned = detach(slots.filled(0, 1));
+        std::thread::spawn(move || drop(owned)).join().unwrap();
+        assert_eq!(slots.room(0).unwrap().as_mut_ptr(), start);
     }
 
     #[test]

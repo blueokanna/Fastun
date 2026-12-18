@@ -95,6 +95,19 @@ impl Loan {
     }
 }
 
+/// Loans and their decoded byte count for one receive attempt.
+pub struct Loans<'a> {
+    frames: &'a mut Vec<Loan>,
+    bytes: u64,
+}
+
+impl Loans<'_> {
+    pub(crate) fn push(&mut self, loan: Loan) {
+        self.bytes += loan.len as u64;
+        self.frames.push(loan);
+    }
+}
+
 /// What reading what was ready came to.
 pub struct Filled {
     /// The device was found empty.
@@ -141,7 +154,7 @@ impl Filled {
 pub unsafe trait Source: Wait + Send {
     /// Reads the frames that are ready into the source's own memory, without waiting, and lists
     /// them in order. Frames lent before are done with.
-    fn fill(&mut self, frames: &mut Vec<Loan>, stats: &mut ReaderStats) -> Filled;
+    fn fill(&mut self, frames: &mut Loans<'_>, stats: &mut ReaderStats) -> Filled;
 
     /// The first `upto` frames of the last fill are done with. A source that lends memory of
     /// its driver gives it back here.
@@ -572,10 +585,14 @@ impl<L: Layer> Reader<L> {
     fn attempt(&mut self) -> io::Result<bool> {
         self.lent.clear();
         self.next = 0;
-        let filled = self.source.fill(&mut self.lent, &mut self.stats);
+        let mut loans = Loans {
+            frames: &mut self.lent,
+            bytes: 0,
+        };
+        let filled = self.source.fill(&mut loans, &mut self.stats);
+        self.stats.bytes += loans.bytes;
         self.dry = filled.dry;
         self.stats.frames += self.lent.len() as u64;
-        self.stats.bytes += self.lent.iter().map(|frame| frame.len as u64).sum::<u64>();
         if let Some(error) = filled.error {
             if self.lent.is_empty() {
                 return Err(error);
@@ -995,10 +1012,7 @@ impl<'a> LentFrame<'a> {
             Some(block) => {
                 // SAFETY: the source holds the block for as long as the frame is lent, and the
                 // batch that lent it is still borrowed: the block is alive and shared from here.
-                let block = unsafe {
-                    Arc::increment_strong_count(block.as_ptr());
-                    Arc::from_raw(block.as_ptr())
-                };
+                let block = unsafe { Block::detach(block) };
                 let start = bytes.as_ptr().addr() - block.start().as_ptr().addr();
                 let range = start..start + bytes.len();
                 assert!(range.end <= block.len(), "frame outside its receive block");

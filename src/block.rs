@@ -3,6 +3,7 @@
 use crate::os::{self as io, Mutex, lock};
 use alloc::{boxed::Box, format, sync::Arc, vec::Vec};
 use core::ptr::NonNull;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 /// Zeroed memory from the allocator, freed when it is dropped. Its bytes are reached only
 /// through the pointer it hands out, never through a reference to all of it, so stretches of it
@@ -98,6 +99,7 @@ impl Pool {
                 start: unsafe { start.add(index * size) },
                 more: None,
                 pool: pool.clone(),
+                detached: AtomicBool::new(false),
             }));
         }
         Ok((pool, blocks))
@@ -111,6 +113,7 @@ impl Pool {
                 start,
                 more: None,
                 pool: self.clone(),
+                detached: AtomicBool::new(false),
             }));
         }
         let kept = free.more.pop();
@@ -123,6 +126,7 @@ impl Pool {
             start: memory.start(),
             more: Some(memory),
             pool: self.clone(),
+            detached: AtomicBool::new(false),
         }))
     }
 }
@@ -134,6 +138,8 @@ pub struct Block {
     /// The block's own memory, for a block that is not part of its pool's first allocation.
     more: Option<Memory>,
     pool: Arc<Pool>,
+    /// A frame took an additional reference since the reader last had exclusive access.
+    detached: AtomicBool,
 }
 
 // SAFETY: the memory is the pool's or the block's own; who may touch it is settled by who holds
@@ -149,6 +155,35 @@ impl Block {
 
     pub fn len(&self) -> usize {
         self.pool.size
+    }
+
+    /// Checks whether a receive slot can write to its block again.
+    #[cfg(unix)]
+    pub(crate) fn can_reuse(block: &mut Arc<Self>) -> bool {
+        // Only the reader marks the block as detached, before handing it to the caller.
+        // get_mut synchronizes with a possible last drop on another thread.
+        if block.detached.load(Ordering::Relaxed) {
+            let Some(block) = Arc::get_mut(block) else {
+                return false;
+            };
+            *block.detached.get_mut() = false;
+        }
+        true
+    }
+
+    /// Takes an additional reference for an owned frame.
+    ///
+    /// # Safety
+    ///
+    /// `block` came from `Arc::as_ptr`. The receive slot still holds its `Arc` and cannot
+    /// attempt to reuse the block while this call is in progress.
+    pub(crate) unsafe fn detach(block: NonNull<Self>) -> Arc<Self> {
+        // SAFETY: the slot keeps the allocation alive and is borrowed for this operation.
+        unsafe {
+            block.as_ref().detached.store(true, Ordering::Relaxed);
+            Arc::increment_strong_count(block.as_ptr());
+            Arc::from_raw(block.as_ptr())
+        }
     }
 }
 

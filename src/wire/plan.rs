@@ -45,9 +45,7 @@ pub struct Takes {
 
 impl Takes {
     fn check_frame(&self, len: usize, first: Option<u8>) -> Result<(), WireError> {
-        if len == 0 {
-            return Err(invalid("a device write requires a nonempty frame"));
-        }
+        check_nonempty(len)?;
         if self.framing.prefix.family().is_some()
             && !matches!(first.map(|byte| byte >> 4), Some(4 | 6))
         {
@@ -100,6 +98,12 @@ pub trait Writes {
 
     /// Hands `each` the pieces of write `index` in order. No piece is empty.
     fn pieces<'a>(&'a self, index: usize, each: impl FnMut(&'a [u8]));
+
+    /// Returns a write when it is available as one nonempty slice, including its device prefix.
+    /// The slice must match the complete write returned by [`Self::pieces`].
+    fn contiguous(&self, _index: usize) -> Option<&[u8]> {
+        None
+    }
 }
 
 /// A growable transmit planner. Use [`PlanStorage::planner`] for fixed storage.
@@ -153,7 +157,7 @@ impl BatchLimits {
             .and_then(|prefixes| bytes.checked_add(prefixes))
             .and_then(|extra| used.checked_add(extra))
             .filter(|total| *total <= self.max_wire_bytes)
-            .ok_or_else(|| invalid("the transmit batch exceeds the encoded byte limit"))
+            .ok_or_else(encoded_limit)
     }
 }
 
@@ -293,22 +297,22 @@ impl Planner<'_> {
         takes: &Takes,
         packets: &[P],
     ) -> Result<Option<usize>, WireError> {
-        let mut bytes = 0;
+        let mut remaining = self.limits.max_wire_bytes;
         for packet in packets {
             if packet.gso().is_some() || matches!(packet.checksum(), Checksum::Partial { .. }) {
                 return Ok(None);
             }
-            let head = packet_head(packet)?;
-            takes.check_frame(head.len, None)?;
-            if head.len > takes.max_frame {
+            let len = packet_head(packet)?.len;
+            check_nonempty(len)?;
+            if len > takes.max_frame {
                 return Err(too_long());
             }
-            bytes = self.limits.encoded_size(bytes, 1, head.len, 0)?;
+            remaining = remaining.checked_sub(len).ok_or_else(encoded_limit)?;
         }
         if packets.len() > self.limits.max_writes {
             return Err(invalid("the transmit batch exceeds the device write limit"));
         }
-        Ok(Some(bytes))
+        Ok(Some(self.limits.max_wire_bytes - remaining))
     }
 
     fn admit(
@@ -756,6 +760,18 @@ fn packet_head(packet: &impl Parts) -> Result<Head<'_>, WireError> {
     Head::of(packet)
 }
 
+fn check_nonempty(len: usize) -> Result<(), WireError> {
+    if len == 0 {
+        return Err(invalid("a device write requires a nonempty frame"));
+    }
+    Ok(())
+}
+
+#[cold]
+fn encoded_limit() -> WireError {
+    invalid("the transmit batch exceeds the encoded byte limit")
+}
+
 /// Whether the IP packet at `link`, whose transport header was not read, may be one of a TCP or
 /// UDP flow: a fragment, or a packet behind IPv6 extension headers.
 fn may_be_of_a_flow(data: &[u8], link: usize) -> bool {
@@ -832,6 +848,17 @@ impl<P> Copy for Planned<'_, P> {}
 impl<P: Parts> Writes for Planned<'_, P> {
     fn count(&self) -> usize {
         self.writes.len() + self.plain_count
+    }
+
+    fn contiguous(&self, index: usize) -> Option<&[u8]> {
+        if index < self.plain_count {
+            let packet = &self.packets[index];
+            if packet.pieces() == 0 {
+                let head = packet.head();
+                return (!head.is_empty()).then_some(head);
+            }
+        }
+        None
     }
 
     fn pieces<'a>(&'a self, index: usize, mut each: impl FnMut(&'a [u8])) {

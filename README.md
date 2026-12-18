@@ -1,6 +1,6 @@
-# fastun
+# Fastun
 
-[简体中文](README_ZH.md) · Rust 1.88+ · Edition 2024 · [Apache-2.0](LICENSE)
+[简体中文](README_ZH.md)
 
 `fastun` provides TUN queues for IP packets and TAP queues for Ethernet frames. Applications can read a batch of borrowed frames, forward packets with their offload metadata, or receive individual packets with checksums completed in software.
 
@@ -73,7 +73,7 @@ cargo +nightly-2026-11-08 build --locked --manifest-path "$nostd/Cargo.toml" \
 
 `PlanStorage<P, W, S>` holds the flow table and space for `P` input packets, `W` output writes and `S` bytes of scratch data. The arrays live inside the value. Account for the entire type with `core::mem::size_of`, especially on a small stack.
 
-`Planner::prepare` validates a batch against the destination's `Takes` and returns a `Planned` value that borrows the input. Iterate over `Writes::count()` and submit all slices from each `Writes::pieces(index, …)` call as **one frame**. For devices that require a contiguous frame, `wire::gather_into` copies it into a caller-provided buffer. Keep the input stable until submission finishes. `Takes::vectored` handles a single packet with complete checksums.
+`Planner::prepare` validates a batch against the destination's `Takes` and returns a `Planned` value that borrows the input. Iterate over `Writes::count()` and submit all slices from each `Writes::pieces(index, …)` call as **one frame**. `Writes::contiguous(index)` can borrow the entire encoded frame as one slice when that layout is available. `wire::gather_into` can assemble a frame into a caller-provided buffer. Keep the input stable until submission finishes. `Takes::vectored` handles a single packet with complete checksums.
 
 Payloads stay in their original slices. Scratch space holds device prefixes and rewritten headers. Software segmentation needs a header for every output segment. Checksum completion needs a copy through the end of the checksum field. If a limit or capacity is exceeded, the planner returns `WireError`, clears all writes and can be reused immediately. [Tested `PlanStorage` example](src/wire/plan/storage.rs)
 
@@ -129,7 +129,7 @@ On Linux, `Uring::Auto` falls back to direct system calls when fixed-buffer I/O 
 
 ![Linux benchmark comparing two fastun builds across packet sizes, batch sizes and TUN directions](assets/performance-linux.svg)
 
-In the historical Linux tests, planning batches of 32 or 128 IP packets cost **90.5–92.5% less per packet** after optimization. Time per 1,500-byte packet through TUN and a UDP socket fell by up to **22.2%** and rose by up to **5.2%**, depending on direction and batch size. Offloads were disabled for both builds.
+In the historical Linux tests, planning batches of 32 or 128 IP packets cost **90.5–92.5% less per packet** after optimization. Time per 1,500-byte packet through TUN and a UDP socket fell by up to **22.2%** and rose by up to **5.2%**, depending on direction and batch size. Offloads were disabled for both builds. [Batch I/O follow-up measurements](assets/benchmarks/README.md#batch-io-follow-up--批量收发复测)
 
 ### IPv4 and IPv6 checksums
 

@@ -88,8 +88,6 @@ impl Backlog {
             let start = self.bytes.len();
             let mut fits = true;
             list.pieces(index, |piece| {
-                // A caller-supplied AsRef can return a different slice on a later visit.
-                // Never allocate beyond the preflight reservation after a partial write.
                 fits &= piece.len() <= limit.saturating_sub(self.bytes.len());
                 if fits {
                     self.bytes.extend_from_slice(piece);
@@ -127,10 +125,13 @@ impl Writes for Backlog {
     }
 
     fn pieces<'a>(&'a self, index: usize, mut each: impl FnMut(&'a [u8])) {
-        let index = self.next + index;
-        let bytes = &self.bytes[self.bytes_at(index)..self.ends[index]];
-        if !bytes.is_empty() {
+        if let Some(bytes) = self.contiguous(index) {
             each(bytes);
         }
+    }
+
+    fn contiguous(&self, index: usize) -> Option<&[u8]> {
+        let index = self.next + index;
+        Some(&self.bytes[self.bytes_at(index)..self.ends[index]])
     }
 }

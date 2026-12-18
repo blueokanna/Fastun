@@ -22,7 +22,7 @@ use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
 use super::tap::Tap;
 use super::wait::{Event, Signal, Watch, signalled, wait};
 use crate::block::Memory;
-use crate::io::{Filled, Loan, ReaderStats, Wait, WriterStats};
+use crate::io::{Filled, Loan, Loans, ReaderStats, Wait, WriterStats};
 
 /// Room around the Ethernet payload the driver carries: the Ethernet header and one VLAN tag.
 const FRAME_OVERHEAD: usize = 14 + 4;
@@ -186,7 +186,7 @@ impl Source {
 
     /// Posts again the reads whose frames were handed out, then collects the reads that
     /// finished, in the order they were posted.
-    fn refill(&mut self, frames: &mut Vec<Loan>, stats: &mut ReaderStats) -> Filled {
+    fn refill(&mut self, frames: &mut Loans<'_>, stats: &mut ReaderStats) -> Filled {
         self.watch.disarm();
         let count = self.reads.len();
         while self.collected > 0 {
@@ -251,7 +251,7 @@ impl Wait for Source {
 // A buffer goes back to the driver only when the source fills again and posts its read anew,
 // and is freed only when the source is dropped, after the reads that still run were cancelled.
 unsafe impl crate::io::Source for Source {
-    fn fill(&mut self, frames: &mut Vec<Loan>, stats: &mut ReaderStats) -> Filled {
+    fn fill(&mut self, frames: &mut Loans<'_>, stats: &mut ReaderStats) -> Filled {
         let filled = self.refill(frames, stats);
         stats.calls += std::mem::take(&mut self.calls);
         filled

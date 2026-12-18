@@ -224,6 +224,8 @@ mod tests {
         });
         let batch = planner.prepare(&BARE, &packets).unwrap();
         assert_eq!((batch.count(), batch.wire_bytes()), (2, 5));
+        assert_eq!(batch.contiguous(0), None);
+        assert!(core::ptr::eq(batch.contiguous(1).unwrap(), packets[1].head));
         let mut expected = [body[0], body[2]].into_iter();
         batch.pieces(0, |part| {
             assert!(core::ptr::eq(part, expected.next().unwrap()));

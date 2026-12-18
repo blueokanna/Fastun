@@ -1,6 +1,6 @@
-# fastun
+# Fastun
 
-[English](README.md) · Rust 1.88 及以上 · Edition 2024 · [Apache-2.0](LICENSE)
+[English](README.md)
 
 `fastun` 通过 TUN 队列收发 IP 报文，通过 TAP 队列收发以太网帧。应用可以批量借用接收帧，保留卸载元数据直接转发，也可以逐包读取，由库完成分段和校验和计算。
 
@@ -73,7 +73,7 @@ cargo +nightly-2026-11-08 build --locked --manifest-path "$nostd/Cargo.toml" \
 
 `PlanStorage<P, W, S>` 内含流表和固定数组，最多接收 `P` 个输入报文、记录 `W` 次设备写入，并提供 `S` 字节的暂存空间。在栈空间有限的环境中，应通过 `core::mem::size_of` 计算整个类型的大小。
 
-`Planner::prepare` 根据目标设备的 `Takes` 校验整个批次，返回借用原始输入的 `Planned`。按 `Writes::count()` 遍历写入项，每次 `Writes::pieces(index, …)` 返回的所有切片须**作为同一帧提交**。若设备要求一帧占用连续内存，可用 `wire::gather_into` 将其复制到调用方提供的缓冲区。提交完成前，输入内容和切片布局必须保持稳定。校验和已完整的单个报文也可用 `Takes::vectored` 提交。
+`Planner::prepare` 根据目标设备的 `Takes` 校验整个批次，返回借用原始输入的 `Planned`。按 `Writes::count()` 遍历写入项，每次 `Writes::pieces(index, …)` 返回的所有切片须**作为同一帧提交**。编码后的帧已位于连续内存时，`Writes::contiguous(index)` 可以直接借用整帧。需要拼接时可用 `wire::gather_into` 将其复制到调用方提供的缓冲区。提交完成前，输入内容和切片布局必须保持稳定。校验和已完整的单个报文也可用 `Takes::vectored` 提交。
 
 负载保留在原始切片中。暂存区用于设备前缀和改写后的报文头。软件分段时，每段都需要独立的报文头。软件补全校验和时，需要复制从帧起始处到校验和字段末尾的字节。超出限额或存储容量时，规划器返回 `WireError`，清空本批次的写入项，随后即可复用。 [`PlanStorage` 文档测试](src/wire/plan/storage.rs)
 
@@ -129,7 +129,7 @@ Linux 下，若固定缓冲区 I/O 不可用，`Uring::Auto` 可回退到直接�
 
 ![两版 fastun 在不同包长、批量大小和 TUN 收发方向上的耗时对比](assets/performance-linux.svg)
 
-历史 Linux 测试中，批量为 32 或 128 个 IP 报文时，优化后的发送规划每包耗时降低 **90.5%–92.5%**。1,500 字节报文经过 TUN 与 UDP 套接字时，每包耗时随方向和批量不同，变化介于 **下降 22.2%** 与 **上升 5.2%**。两版均关闭卸载。
+历史 Linux 测试中，批量为 32 或 128 个 IP 报文时，优化后的发送规划每包耗时降低 **90.5%–92.5%**。1,500 字节报文经过 TUN 与 UDP 套接字时，每包耗时随方向和批量不同，变化介于 **下降 22.2%** 与 **上升 5.2%**。两版均关闭卸载。 [批量收发复测数据](assets/benchmarks/README.md#batch-io-follow-up--批量收发复测)
 
 ### IPv4 与 IPv6 校验和
 

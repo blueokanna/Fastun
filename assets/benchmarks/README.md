@@ -21,6 +21,22 @@ Case names end with the IP packet size in bytes and the number of packets per ba
 
 [Raw samples](linux-tun.csv) · [Harness source](linux-tun.rs)
 
+### Batch I/O follow-up / 批量收发复测
+
+The follow-up compares `571bcf1` with the batch I/O revision. Both builds ran the same harness with `alloc`, Rust 1.100.1, `x86_64-unknown-linux-musl`, Thin LTO and one codegen unit. The 16 rounds balanced the order of both builds in a single one-vCPU QEMU guest using WHPX, on an Intel Core i7-11850H host. The guest ran Linux 6.18.68 with TUN offloads disabled and `net.core.rmem_default` set to 2 MiB. Each build has 24 post-warmup samples per case.
+
+复测将 `571bcf1` 与本次修改后的版本对照，两版共用同一份基准源码。使用相同的 `alloc` 配置、构建参数和单 vCPU 虚拟机，关闭 TUN 卸载，且将来宾系统的默认套接字接收缓冲区设为 2 MiB。每个用例对每种构建采集 24 个预热后的样本。
+
+| 1,500-byte packets / 1,500 字节报文 | Before, ns/packet | After, ns/packet | Change |
+| --- | ---: | ---: | ---: |
+| TUN write → UDP receive, 32 packets | 2,432.756 | 2,394.025 | −1.59% |
+| UDP send → TUN read, 32 packets | 2,689.292 | 2,597.840 | −3.40% |
+| UDP send → TUN read, 128 packets | 2,506.965 | 2,570.336 | +2.53% |
+
+For the 128-packet receive case, the two halves of this run yielded +4.13% and −3.26%. For single 64-byte packets, send and receive elapsed times rose by 8.02% and 9.01% respectively. The complete CSV also records the vectored and userspace planning workloads.
+
+128 包接收在本轮复测的前半和后半分别变化 +4.13% 和 −3.26%。64 字节单包的发送和接收耗时分别上升 8.02% 和 9.01%。CSV 同时记录了散布写入及用户态规划的结果。 [Raw samples / 原始样本](linux-tun-batch.csv)
+
 ## Windows checksum / Windows 校验和
 
 Both builds used the merged Fastun crate with default features disabled and differed in the pseudo-header implementation. The harness ran on Windows x86-64 with an Intel Core i7-11850H, Rust 1.100.1, release mode, Thin LTO and one codegen unit. Both builds ran alternately on the same logical CPU. Each sample warmed up with one million calculations and timed the next twelve million. For each workload, both builds produced the same accumulated checksum. The UDP workloads compute the pseudo-header and a 64-byte buffer checksum.
