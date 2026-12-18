@@ -1,0 +1,120 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - run: cargo test --workspace --all-features --locked
+      - run: cargo check -p fastun --locked
+      - name: Enable forwarding for kernel tests
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1
+      - name: Linux TUN and TAP
+        if: runner.os == 'Linux'
+        run: >
+          cargo test --locked -p fastun --all-features
+          --config 'target."cfg(target_os = \"linux\")".runner = ["sudo", "--"]'
+          --test device --test tap --test kernel -- --ignored --test-threads=1
+      - name: macOS utun and feth
+        if: runner.os == 'macOS'
+        run: >-
+          cargo test --locked -p fastun --features tokio,async-io,futures
+          --config 'target."cfg(target_os = \"macos\")".runner = ["sudo", "--"]'
+          --test device --test tap -- --ignored --test-threads=1
+      - name: Windows Wintun and TAP packet I/O
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $drivers = Join-Path $env:RUNNER_TEMP fastun-drivers
+          New-Item -ItemType Directory -Path $drivers | Out-Null
+          function Expand-DriverArchive($Uri, $Name, $Sha256) {
+            $archive = Join-Path $drivers "$Name.zip"
+            Invoke-WebRequest -Uri $Uri -OutFile $archive -MaximumRetryCount 2
+            if ((Get-FileHash -Path $archive -Algorithm SHA256).Hash -ne $Sha256) {
+              throw "Checksum mismatch for $Name"
+            }
+            Expand-Archive -Path $archive -DestinationPath $drivers
+          }
+          Expand-DriverArchive 'https://www.wintun.net/builds/wintun-0.14.1.zip' 'wintun' '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51'
+          Expand-DriverArchive 'https://github.com/OpenVPN/tap-windows6/releases/download/9.27.0/dist.win10.zip' 'tap-windows' '36e2609b7ceefedcb978ce5c48caf9e0e5af83423717c4e2e3c1d7ebca8f62a5'
+          pnputil /add-driver (Join-Path $drivers 'dist.win10/amd64/OemVista.inf')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-NetFirewallRule -DisplayName 'fastun UDP integration tests' -Direction Inbound -Action Allow -Protocol UDP -LocalAddress '10.173.0.1','10.174.0.1','fd73::1','fd74::1' | Out-Null
+          $env:FASTUN_WINTUN = Join-Path $drivers 'wintun/bin/amd64/wintun.dll'
+          cargo test --locked -p fastun --all-features --test windows -- udp_round_trip --ignored --test-threads=1
+
+  cross:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - run: rustup target add thumbv6m-none-eabi x86_64-unknown-freebsd x86_64-unknown-netbsd x86_64-unknown-illumos
+      - run: cargo test --locked -p fastun-wire --no-default-features
+      - run: cargo check --locked -p fastun --no-default-features --target thumbv6m-none-eabi
+      - run: cargo check --locked -p fastun --no-default-features --features alloc --target thumbv6m-none-eabi
+      - run: cargo check --locked -p fastun --all-features --target x86_64-unknown-freebsd
+      - run: cargo check --locked -p fastun --all-features --target x86_64-unknown-netbsd
+      - run: cargo check --locked -p fastun --all-features --target x86_64-unknown-illumos
+
+  android:
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-linux-android, armv7-linux-androideabi, i686-linux-android, x86_64-linux-android]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - run: rustup target add "$FASTUN_TARGET"
+        env:
+          FASTUN_TARGET: ${{ matrix.target }}
+      - run: cargo check --locked -p fastun --all-features --all-targets --target "$FASTUN_TARGET"
+        env:
+          FASTUN_TARGET: ${{ matrix.target }}
+
+  ios:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - run: rustup target add aarch64-apple-ios
+      - run: cargo check --locked -p fastun --all-features --target aarch64-apple-ios
+
+  openbsd:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: cross-platform-actions/action@30cde56b87a128507bebea9531205087890ee360
+        with:
+          operating_system: openbsd
+          version: '7.9'
+          memory: 6G
+          cpu_count: 4
+          sync_files: runner-to-vm
+      - shell: cpa.sh {0} --sync-files none
+        run: sudo pkg_add rust
+      - shell: cpa.sh {0} --sync-files none
+        run: >-
+          cargo test --locked -p fastun --all-features
+          --config 'target."cfg(unix)".runner = ["sudo", "--"]'
+          --test device --test tap -- --ignored --test-threads=1

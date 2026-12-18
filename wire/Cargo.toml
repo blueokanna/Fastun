@@ -1,0 +1,25 @@
+[package]
+name = "fastun-wire"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Packet framing, checksums and segmentation for fastun"
+license.workspace = true
+repository.workspace = true
+keywords = ["checksum", "gso", "packet", "tun", "tap"]
+categories = ["network-programming", "no-std", "no-std::no-alloc"]
+
+[features]
+default = ["alloc"]
+alloc = []
+std = ["alloc"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[dev-dependencies]
+proptest = "1.12"
+
+[lints]
+workspace = true

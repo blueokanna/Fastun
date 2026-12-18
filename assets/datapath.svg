@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 360" role="img" aria-labelledby="title desc">
+  <title id="title">fastun queue data path</title>
+  <desc id="desc">A device frame enters the reader buffer where metadata is decoded. A batch borrows frames for forwarding or in-place segmentation. Transmit planning selects native offload, software segmentation or gathered writes by device capability.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0l10 5-10 5z" fill="#53dca3"/>
+    </marker>
+  </defs>
+  <style>
+    .heading { fill: #f1f8fc; font: 700 26px system-ui, sans-serif }
+    .title { fill: #f1f8fc; font: 700 18px system-ui, sans-serif }
+    .body { fill: #c0d6e3; font: 15px system-ui, sans-serif }
+    .label { fill: #7ee8ba; font: 600 15px ui-monospace, Consolas, monospace }
+    .arrow { fill: none; stroke: #53dca3; stroke-width: 2; marker-end: url(#arrow) }
+  </style>
+  <rect width="960" height="360" rx="20" fill="#101c28"/>
+  <text class="heading" x="30" y="49">Queue data path</text>
+  <text class="label" x="30" y="90">RECEIVE</text>
+  <text class="label" x="30" y="232">TRANSMIT</text>
+  <g fill="#172b3a" stroke="#3a586d">
+    <rect x="30" y="103" width="260" height="80" rx="11"/>
+    <rect x="350" y="103" width="260" height="80" rx="11"/>
+    <rect x="670" y="103" width="260" height="80" rx="11"/>
+    <rect x="30" y="245" width="260" height="80" rx="11"/>
+    <rect x="350" y="245" width="260" height="80" rx="11"/>
+    <rect x="670" y="245" width="260" height="80" rx="11"/>
+  </g>
+  <path class="arrow" d="M297 143h45"/><path class="arrow" d="M617 143h45"/>
+  <path class="arrow" d="M800 189v48"/>
+  <path class="arrow" d="M662 285h-45"/><path class="arrow" d="M342 285h-45"/>
+  <g class="title">
+    <text x="48" y="133">Device queue</text>
+    <text x="368" y="133">Decode framing</text>
+    <text x="688" y="133">Borrow frames</text>
+    <text x="688" y="275">Packets or pieces</text>
+    <text x="368" y="275">Plan and admit writes</text>
+    <text x="48" y="275">Device queue</text>
+  </g>
+  <g class="body">
+    <text x="48" y="158">IP or Ethernet plus device prefix</text>
+    <text x="368" y="158">Checksum and segment metadata</text>
+    <text x="688" y="158">Forward, split in place, or retain</text>
+    <text x="688" y="300">Headers and payload slices</text>
+    <text x="368" y="300">Account for prefixes and GSO</text>
+    <text x="48" y="300">Submit using the host backend</text>
+  </g>
+</svg>

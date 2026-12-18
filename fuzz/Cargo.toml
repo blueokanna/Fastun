@@ -1,0 +1,54 @@
+[package]
+name = "fastun-fuzz"
+version = "0.1.0"
+authors = ["blueokanna"]
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+repository = "https://github.com/blueokanna/fastun"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+fastun-wire = { path = "../wire", version = "0.1.0" }
+libfuzzer-sys = "0.4"
+
+[workspace]
+
+[[bin]]
+name = "checksum"
+path = "fuzz_targets/checksum.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "frames"
+path = "fuzz_targets/frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tun_hdr"
+path = "fuzz_targets/tun_hdr.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "joining"
+path = "fuzz_targets/joining.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "claims"
+path = "fuzz_targets/claims.rs"
+test = false
+doc = false
+bench = false
