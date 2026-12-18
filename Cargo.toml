@@ -21,6 +21,7 @@ description = "TUN/TAP queues with batched I/O, segmentation offload and no_std 
 license.workspace = true
 repository.workspace = true
 readme = "README.md"
+exclude = ["/.github"]
 keywords = ["tun", "tap", "network", "wintun", "utun"]
 categories = ["network-programming", "asynchronous", "os"]
 

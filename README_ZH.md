@@ -30,7 +30,7 @@ fastun = { version = "0.1", default-features = false, features = ["alloc"] }
 
 两种构建共用 TUN 驱动、`NETLINK_ROUTE` 配置和队列实现。可从 `fastun::os` 导入 `ErrorKind`、`IoSlice` 和 `IoSliceMut`，从 `fastun::os::fd` 导入 `OwnedFd`。启用 `std` 时，这些路径导出标准库类型。关闭 `std` 时，阻塞调用通过 `poll` 等待就绪，用单调时钟计算超时，用 `eventfd` 唤醒等待线程。异步运行时适配和 `io_uring` 需要 `std`。
 
-独立的 `no_std` 应用需提供全局分配器和 panic 处理函数，并链接支持 POSIX 线程的系统 C 库。Fastun 本身可用稳定版 Rust 构建。部分工具链预编译的 `core` 和 `alloc` 即使在应用设置 `panic = "abort"` 后仍引用 `rust_eh_personality` 等展开符号。[独立设备测试](tests/nostd/src/main.rs) 按应用的 panic 策略重编这两个库。在使用 GNU 工具链的 x86-64 Linux 上，可用以下命令构建。
+独立的 `no_std` 应用需提供全局分配器和 panic 处理函数，并链接支持 POSIX 线程的系统 C 库。Fastun 本身可用稳定版 Rust 构建。部分工具链预编译的 `core` 和 `alloc` 即使在应用设置 `panic = "abort"` 后仍引用 `rust_eh_personality` 等展开符号。独立设备测试按应用的 panic 策略重编这两个库。请在使用 GNU 工具链的 x86-64 Linux 上，从仓库根目录运行以下命令。 [独立设备测试](https://github.com/blueokanna/fastun/blob/main/tests/nostd/src/main.rs)
 
 ```sh
 rustup toolchain install nightly-2026-11-08 --profile minimal --component rust-src
@@ -44,7 +44,7 @@ cargo +nightly-2026-11-08 build --locked --manifest-path tests/nostd/Cargo.toml 
 
 `Planner::prepare` 根据目标设备的 `Takes` 校验整个批次，返回借用原始输入的 `Planned`。按 `Writes::count()` 遍历写入项，每次 `Writes::pieces(index, …)` 返回的所有切片须**作为同一帧提交**。若设备要求一帧占用连续内存，可用 `wire::gather_into` 将其复制到调用方提供的缓冲区。提交完成前，输入内容和切片布局必须保持稳定。校验和已完整的单个报文也可用 `Takes::vectored` 提交。
 
-负载保留在原始切片中。暂存区用于设备前缀和改写后的报文头。软件分段时，每段都需要独立的报文头。软件补全校验和时，需要复制从帧起始处到校验和字段末尾的字节。超出限额或存储容量时，规划器返回 `WireError`，清空本批次的写入项，随后即可复用。具体用法见 [`PlanStorage` 文档测试](wire/src/plan/storage.rs)。
+负载保留在原始切片中。暂存区用于设备前缀和改写后的报文头。软件分段时，每段都需要独立的报文头。软件补全校验和时，需要复制从帧起始处到校验和字段末尾的字节。超出限额或存储容量时，规划器返回 `WireError`，清空本批次的写入项，随后即可复用。 [`PlanStorage` 文档测试](https://github.com/blueokanna/fastun/blob/main/wire/src/plan/storage.rs)
 
 ## 设备队列
 
@@ -112,9 +112,9 @@ cargo test --locked -p fastun --no-default-features --features alloc --test nati
 cargo test --locked -p fastun --all-features --test native --test device --test tap --test kernel -- --ignored --test-threads=1
 ```
 
-[Android 测试应用](tests/nostd/android/Main.java) 通过系统对话框获取 VPN 授权，再将 `VpnService` 描述符交给 [Rust 动态库](tests/nostd/src/vpn.rs)，校验 IPv4 和 IPv6 的 UDP 回包，并确认释放描述符后 VPN 已关闭。[模拟器脚本](.github/scripts/android.sh) 在 SELinux 强制模式下以普通应用身份运行该测试。Android 15 的 x86-64 镜像通过系统的原生桥转译 ARM64 动态库。特权 TUN 和 TAP 测试在独立网络命名空间中运行，覆盖静态链接 Bionic 的 32 位程序。
+Android 测试应用通过系统对话框获取 VPN 授权，再将 `VpnService` 描述符交给 Rust 动态库，校验 IPv4 和 IPv6 的 UDP 回包，并确认释放描述符后 VPN 已关闭。模拟器在 SELinux 强制模式下以普通应用身份运行该测试。Android 15 的 x86-64 镜像通过系统的原生桥转译 ARM64 动态库。特权 TUN 和 TAP 测试在独立网络命名空间中运行，覆盖静态链接 Bionic 的 32 位程序。 [测试应用](https://github.com/blueokanna/fastun/blob/main/tests/nostd/android/Main.java) · [Rust 动态库](https://github.com/blueokanna/fastun/blob/main/tests/nostd/src/vpn.rs) · [模拟器脚本](https://github.com/blueokanna/fastun/blob/main/.github/scripts/android.sh)
 
-在 Windows 上，将 `FASTUN_WINTUN` 设为 DLL 的绝对路径，选择 `--test windows`。各平台的驱动版本、构建检查与测试命令见 [CI 配置](.github/workflows/ci.yml)。
+在 Windows 上，将 `FASTUN_WINTUN` 设为 DLL 的绝对路径，选择 `--test windows`。各平台的驱动版本、构建检查与测试命令见 CI。 [CI 配置](https://github.com/blueokanna/fastun/blob/main/.github/workflows/ci.yml)
 
 使用 `cargo build --release -p fastun-bench` 构建测量工具。启动 `fastun-reflect pass` 或 `fastun-reflect split`，运行 `fastun-load serve 10.80.0.1`，再向 `10.80.0.2` 发起 `up`、`down`、`udp` 或 `echo` 测试。记录内核版本、CPU、MTU、队列数、报文大小及协商后的卸载能力，便于复测。
 
@@ -122,8 +122,8 @@ cargo test --locked -p fastun --all-features --test native --test device --test 
 
 `cargo package --locked -p fastun-wire -p fastun` 会构建并验证两个发布包。标签必须与工作区版本一致，例如 `v0.1.0`。发布作业确认对应提交在 `main` 上通过 CI 后，依次上传 `fastun-wire` 和 `fastun`。
 
-每个 crate 首次上传时，从 GitHub 的 `crates-io` 环境读取 `CRATES_IO_BOOTSTRAP_TOKEN`。该令牌需要新建 crate 的发布权限。后续发布使用 Trusted Publishing，在 crates.io 为两个 crate 配置 `publish.yml` 工作流和 `crates-io` 环境。两个 crate 首发完成后，可删除 GitHub secret 并撤销令牌。 [发布工作流](.github/workflows/publish.yml) · [Trusted Publishing 文档](https://crates.io/docs/trusted-publishing/)
+每个 crate 首次上传时，从 GitHub 的 `crates-io` 环境读取 `CRATES_IO_BOOTSTRAP_TOKEN`。该令牌需要新建 crate 的发布权限。后续发布使用 Trusted Publishing，在 crates.io 为两个 crate 配置 `publish.yml` 工作流和 `crates-io` 环境。两个 crate 首发完成后，可删除 GitHub secret 并撤销令牌。 [发布工作流](https://github.com/blueokanna/fastun/blob/main/.github/workflows/publish.yml) · [Trusted Publishing 文档](https://crates.io/docs/trusted-publishing/)
 
 ## 许可证
 
-Fastun 采用 Apache License 2.0。`fastun-wire` 发布包包含原始源码声明。 [许可证](LICENSE) · [原始声明](wire/THIRD-PARTY-NOTICES)
+Fastun 采用 Apache License 2.0。`fastun-wire` 发布包包含原始源码声明。 [许可证](LICENSE) · [原始声明](https://github.com/blueokanna/fastun/blob/main/wire/THIRD-PARTY-NOTICES)

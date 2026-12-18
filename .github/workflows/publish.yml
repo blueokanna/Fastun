@@ -115,6 +115,6 @@ jobs:
             esac
           }
 
-          # Cargo waits for the published version to appear in the index before returning.
+          # Publish the dependency first so Cargo can resolve it for fastun.
           publish fastun-wire "$WIRE_MODE"
           publish fastun "$FASTUN_MODE"

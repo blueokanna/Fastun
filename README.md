@@ -30,7 +30,7 @@ fastun = { version = "0.1", default-features = false, features = ["alloc"] }
 
 Both builds use the same TUN driver, `NETLINK_ROUTE` configuration and queue implementation. Import `ErrorKind`, `IoSlice` and `IoSliceMut` from `fastun::os`, and `OwnedFd` from `fastun::os::fd`. With `std` these paths re-export the standard types. Without `std`, blocking calls use `poll`, a monotonic clock and `eventfd` for interrupts. Runtime adapters and `io_uring` require `std`.
 
-A standalone `no_std` application provides a global allocator and a panic handler and links the system C library with POSIX thread support. The crate builds on stable Rust. Some prebuilt `core` and `alloc` libraries retain unwind references such as `rust_eh_personality` even with `panic = "abort"`. The [standalone device test](tests/nostd/src/main.rs) rebuilds both libraries with the application's panic strategy. On x86-64 Linux with the GNU toolchain, build it with the following commands.
+A standalone `no_std` application provides a global allocator and a panic handler and links the system C library with POSIX thread support. The crate builds on stable Rust. Some prebuilt `core` and `alloc` libraries retain unwind references such as `rust_eh_personality` even with `panic = "abort"`. The standalone device test rebuilds both libraries with the application's panic strategy. Run the following commands from a repository checkout on x86-64 Linux with the GNU toolchain. [Standalone device test](https://github.com/blueokanna/fastun/blob/main/tests/nostd/src/main.rs)
 
 ```sh
 rustup toolchain install nightly-2026-11-08 --profile minimal --component rust-src
@@ -44,7 +44,7 @@ cargo +nightly-2026-11-08 build --locked --manifest-path tests/nostd/Cargo.toml 
 
 `Planner::prepare` validates a batch against the destination's `Takes` and returns a `Planned` value that borrows the input. Iterate over `Writes::count()` and submit all slices from each `Writes::pieces(index, …)` call as **one frame**. For devices that require a contiguous frame, `wire::gather_into` copies it into a caller-provided buffer. Keep the input stable until submission finishes. `Takes::vectored` handles a single packet with complete checksums.
 
-Payloads stay in their original slices. Scratch space holds device prefixes and rewritten headers. Software segmentation needs a header for every output segment. Checksum completion needs a copy through the end of the checksum field. If a limit or capacity is exceeded, the planner returns `WireError`, clears all writes and can be reused immediately. The [tested `PlanStorage` example](wire/src/plan/storage.rs) shows how to borrow the buffers.
+Payloads stay in their original slices. Scratch space holds device prefixes and rewritten headers. Software segmentation needs a header for every output segment. Checksum completion needs a copy through the end of the checksum field. If a limit or capacity is exceeded, the planner returns `WireError`, clears all writes and can be reused immediately. [Tested `PlanStorage` example](https://github.com/blueokanna/fastun/blob/main/wire/src/plan/storage.rs)
 
 ## Device queues
 
@@ -112,9 +112,9 @@ cargo test --locked -p fastun --no-default-features --features alloc --test nati
 cargo test --locked -p fastun --all-features --test native --test device --test tap --test kernel -- --ignored --test-threads=1
 ```
 
-The [Android test app](tests/nostd/android/Main.java) requests authorization through Android's VPN confirmation dialog, passes a `VpnService` descriptor to the [Rust library](tests/nostd/src/vpn.rs), verifies IPv4 and IPv6 UDP replies and waits for the VPN to close. The [emulator script](.github/scripts/android.sh) runs the app under its own UID with SELinux enforcing. The Android 15 x86-64 image runs ARM64 app libraries through its native bridge. Privileged TUN and TAP tests run in a private network namespace, including 32-bit tests linked with static Bionic.
+The Android test app requests authorization through the system VPN dialog, passes a `VpnService` descriptor to the Rust library, verifies IPv4 and IPv6 UDP replies and waits for the VPN to close. The emulator runs the app under its own UID with SELinux enforcing. The Android 15 x86-64 image runs ARM64 app libraries through its native bridge. Privileged TUN and TAP tests run in a private network namespace, including 32-bit tests linked with static Bionic. [Test app](https://github.com/blueokanna/fastun/blob/main/tests/nostd/android/Main.java) · [Rust library](https://github.com/blueokanna/fastun/blob/main/tests/nostd/src/vpn.rs) · [Emulator script](https://github.com/blueokanna/fastun/blob/main/.github/scripts/android.sh)
 
-On Windows, set `FASTUN_WINTUN` to the absolute DLL path and select `--test windows`. The [CI workflow](.github/workflows/ci.yml) lists the driver versions, platform checks and test commands.
+On Windows, set `FASTUN_WINTUN` to the absolute DLL path and select `--test windows`. See CI for the driver versions and test commands. [CI workflow](https://github.com/blueokanna/fastun/blob/main/.github/workflows/ci.yml)
 
 For throughput and latency measurements, build `cargo build --release -p fastun-bench`. Start `fastun-reflect pass` or `fastun-reflect split`, run `fastun-load serve 10.80.0.1` and direct `up`, `down`, `udp` or `echo` to `10.80.0.2`. Record the kernel, CPU, MTU, queue count, packet sizes and negotiated offloads with each result.
 
@@ -122,8 +122,8 @@ For throughput and latency measurements, build `cargo build --release -p fastun-
 
 `cargo package --locked -p fastun-wire -p fastun` builds and verifies both archives. A tag matching the workspace version, such as `v0.1.0`, publishes `fastun-wire` before `fastun` after CI passes on that commit on `main`.
 
-The first upload of each crate uses the `CRATES_IO_BOOTSTRAP_TOKEN` secret in the `crates-io` GitHub environment. Give the token permission to publish new crates. For later versions, configure Trusted Publishing on both crates with the workflow `publish.yml` and the environment `crates-io`. Remove the bootstrap secret and revoke the token after both initial uploads. [Release workflow](.github/workflows/publish.yml) · [Trusted Publishing documentation](https://crates.io/docs/trusted-publishing/)
+The first upload of each crate uses the `CRATES_IO_BOOTSTRAP_TOKEN` secret in the `crates-io` GitHub environment. Give the token permission to publish new crates. For later versions, configure Trusted Publishing on both crates with the workflow `publish.yml` and the environment `crates-io`. Remove the bootstrap secret and revoke the token after both initial uploads. [Release workflow](https://github.com/blueokanna/fastun/blob/main/.github/workflows/publish.yml) · [Trusted Publishing documentation](https://crates.io/docs/trusted-publishing/)
 
 ## License
 
-Fastun is licensed under the Apache License 2.0. The `fastun-wire` package includes the original source notice. [License](LICENSE) · [Original notice](wire/THIRD-PARTY-NOTICES)
+Fastun is licensed under the Apache License 2.0. The `fastun-wire` package includes the original source notice. [License](LICENSE) · [Original notice](https://github.com/blueokanna/fastun/blob/main/wire/THIRD-PARTY-NOTICES)
