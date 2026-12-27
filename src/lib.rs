@@ -33,8 +33,8 @@ compile_error!(
 
 pub mod wire;
 pub use wire::{
-    BatchLimits, Checksum, Frame, Gso, GsoKind, Packet, Pieces, PlanStorage, Segments, WireError,
-    checksum,
+    BatchLimits, Checksum, Frame, Gso, GsoKind, Packet, Pieces, PlanStorage, SegmentViews,
+    Segments, WireError, checksum,
 };
 
 #[cfg(any(
@@ -78,8 +78,8 @@ mod sys;
 mod exports {
     pub use super::device::{Builder, Device, Offload, Tun};
     pub use super::io::{
-        Batch, Interrupt, LentFrame, OwnedFrame, PendingWrites, Queue, Reader, ReaderStats, Writer,
-        WriterStats,
+        Batch, Interrupt, LentFrame, OwnedFrame, OwnedSegments, PendingWrites, Queue, Reader,
+        ReaderStats, WriteDrops, Writer, WriterDropReport, WriterObserver, WriterStats,
     };
     pub use super::layer::{Ip, Layer};
     pub use ipnet::IpNet;
@@ -106,7 +106,7 @@ mod exports {
 ))]
 pub use exports::*;
 #[cfg(feature = "futures")]
-pub use stream::{PacketSink, PacketStream};
+pub use stream::{AsPacket, PacketSink, PacketStream};
 
 #[cfg(all(feature = "std", unix, not(feature = "async-io")))]
 pub(crate) const NO_RUNTIME: &str = "waiting asynchronously needs the tokio feature and a Tokio runtime with its I/O driver, or the async-io feature";

@@ -42,11 +42,11 @@ dependencies = [
 
 [[package]]
 name = "fastun"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "fastun-fuzz"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arbitrary",
  "fastun",

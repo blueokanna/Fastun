@@ -270,11 +270,6 @@ impl Tun {
         self.sessions.read().expect("sessions").current.clone()
     }
 
-    /// The capacity of each ring of a session, in bytes.
-    pub(super) fn ring_capacity(&self) -> u32 {
-        self.ring_capacity
-    }
-
     /// Signalled while the device is up.
     pub(super) fn up_event(&self) -> HANDLE {
         self.up.handle()

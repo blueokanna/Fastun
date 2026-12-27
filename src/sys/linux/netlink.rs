@@ -21,6 +21,8 @@ const DUMP_ATTEMPTS: usize = 16;
 // linux/if_addr.h. Bionic's libc bindings omit the extended address flags.
 const IFA_FLAGS: u16 = 8;
 const IFA_F_NOPREFIXROUTE: u32 = 0x200;
+// linux/if_link.h
+const IFLA_TUN_PI: u16 = 4;
 const _: () = assert!(HEADER == size_of::<libc::nlmsghdr>());
 
 pub(super) struct Netlink {
@@ -170,6 +172,10 @@ impl Netlink {
             },
         )?
         .ok_or_else(|| Error::other("the kernel did not report the link"))
+    }
+
+    pub(super) fn tun_packet_information(&mut self, index: u32) -> Result<Option<bool>> {
+        Ok(self.link(index)?.packet_information)
     }
 
     fn set_link(&mut self, index: u32, kind: u16, value: &[u8]) -> Result<()> {
@@ -348,6 +354,7 @@ struct Link {
     mtu: Option<u32>,
     tx_queue_len: Option<u32>,
     mac: Option<[u8; 6]>,
+    packet_information: Option<bool>,
 }
 
 impl Link {
@@ -365,12 +372,40 @@ impl Link {
                 libc::IFLA_MTU => link.mtu = Some(word(value)?),
                 libc::IFLA_TXQLEN => link.tx_queue_len = Some(word(value)?),
                 libc::IFLA_ADDRESS => link.mac = value.try_into().ok(),
+                libc::IFLA_LINKINFO => link.packet_information = tun_packet_information(value)?,
                 _ => {}
             }
             Ok(())
         })?;
         Ok(link)
     }
+}
+
+fn tun_packet_information(info: &[u8]) -> Result<Option<bool>> {
+    let mut is_tun = false;
+    let mut data = &[][..];
+    attributes(info, |kind, value| {
+        match kind {
+            libc::IFLA_INFO_KIND => is_tun = value == b"tun\0",
+            libc::IFLA_INFO_DATA => data = value,
+            _ => {}
+        }
+        Ok(())
+    })?;
+    let mut packet_information = None;
+    if is_tun {
+        attributes(data, |kind, value| {
+            if kind == IFLA_TUN_PI {
+                packet_information = Some(match value {
+                    [0] => false,
+                    [1] => true,
+                    _ => return Err(invalid()),
+                });
+            }
+            Ok(())
+        })?;
+    }
+    Ok(packet_information)
 }
 
 fn family(net: IpNet) -> u8 {

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="960" height="720" viewBox="0 0 960 720" role="img" aria-labelledby="title desc">
   <title id="title">Fastun queue data path</title>
-  <desc id="desc">The reader decodes device framing and borrows bytes from native receive buffers, the Wintun ring, or optional io_uring fixed buffers. The recv batch can forward a borrowed Packet with its checksum and segmentation metadata, while recv_packet copies one packet, splitting segments and completing checksums as needed. The writer plans Packet or Pieces batches using destination capabilities and admission limits, then submits native, offloaded, or software-prepared writes. After a short write the writer copies only the unwritten suffix and drains it before accepting a new batch.</desc>
+  <desc id="desc">The reader decodes device framing and borrows bytes from native receive buffers, the Wintun ring, or optional io_uring fixed buffers. The recv batch can forward a borrowed Packet with its checksum and segmentation metadata, while recv_packet copies one packet, splitting segments and completing checksums as needed. The writer plans Packet or Pieces batches using destination capabilities and admission limits. Under backpressure it copies only the unwritten frames and drains them before accepting another batch. Flushing also waits for driver completions where available.</desc>
   <defs>
     <linearGradient id="background" x2="1" y2="1" gradientUnits="objectBoundingBox">
       <stop stop-color="#15243a"/>
@@ -99,8 +99,8 @@
   <g>
     <rect class="card" x="56" y="586" width="546" height="80" rx="11"/>
     <text class="title" x="72" y="611">Backpressure and pending writes</text>
-    <text class="body" x="72" y="635">On a short write, copy only the unwritten suffix.</text>
-    <text class="body" x="72" y="656">Drain before new batches. pending() tracks writes and bytes.</text>
+    <text class="body" x="72" y="635">Buffer unwritten frames when the device is full.</text>
+    <text class="body" x="72" y="656">Flush waits for driver completions where available.</text>
     <rect class="card" x="661" y="586" width="225" height="80" rx="11"/>
     <text class="title" x="678" y="620">Device queue</text>
     <text class="body" x="678" y="644">Submit encoded writes</text>

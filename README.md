@@ -1,6 +1,6 @@
 # Fastun
 
-[简体中文](README_ZH.md)
+[简体中文](README_ZH.md) · `0.2.0` · Rust 1.88+
 
 `fastun` provides TUN queues for IP packets and TAP queues for Ethernet frames. Applications can read a batch of borrowed frames, forward packets with their offload metadata, or receive individual packets with checksums completed in software.
 
@@ -12,7 +12,7 @@ Linux and Android support synchronous device I/O with `no_std` and `alloc`. The 
 
 ```toml
 [dependencies]
-fastun = "0.1"
+fastun = "0.2.0"
 ```
 
 On Linux, run this with permission to create a TUN interface. Send IP traffic to another address in `10.80.0.0/24` to read a packet from the queue.
@@ -44,8 +44,9 @@ Use TUN for IP packets and TAP when the application needs Ethernet headers. Choo
 | `default-features = false, features = ["alloc"]` | Includes `wire-alloc`. On Linux and Android it also enables interface configuration, queues, `blocking_*` and `try_*` calls. |
 | Default `std` | Enables all supported host backends, standard I/O types and the `async` and `poll_*` APIs |
 | `tokio` or `async-io` | Unix readiness notifications. Tokio requires a runtime with I/O enabled. Windows uses native events. |
-| `uring` | Registered-buffer I/O on 64-bit Linux 6.4 or later, subject to kernel support and process limits |
-| `bytes` or `futures` | `OwnedFrame` conversion to `Bytes`. `futures` also enables `bytes` and adds `PacketStream` and `PacketSink`. |
+| `uring` | Opt-in registered-buffer receive batching on 64-bit Linux 6.4 or later |
+| `macos-batch` | Opt-in `utun` batching on macOS through `recvmsg_x` and `sendmsg_x` |
+| `bytes` or `futures` | `OwnedFrame` conversion to `Bytes`. `futures` adds `PacketStream` and `PacketSink`. |
 
 Packet processing has zero third-party runtime dependencies with default features disabled, including when `wire-alloc` is enabled. On Linux and Android, synchronous devices use `ipnet` for network prefixes and `libc` for system calls.
 
@@ -55,7 +56,7 @@ Packet processing has zero third-party runtime dependencies with default feature
 
 ```toml
 [dependencies]
-fastun = { version = "0.1", default-features = false, features = ["alloc"] }
+fastun = { version = "0.2.0", default-features = false, features = ["alloc"] }
 ```
 
 Both builds use the same TUN driver, `NETLINK_ROUTE` configuration and queue implementation. Import `ErrorKind`, `IoSlice` and `IoSliceMut` from `fastun::os`, and `OwnedFd` from `fastun::os::fd`. With `std` these paths re-export the standard types. Without `std`, blocking calls use `poll`, a monotonic clock and `eventfd` for interrupts. Runtime adapters and `io_uring` require `std`.
@@ -84,12 +85,20 @@ Payloads stay in their original slices. Scratch space holds device prefixes and 
 | Operation | Behavior |
 | --- | --- |
 | `Reader::recv` | Borrows frames until the batch is dropped. `frame.packet()` preserves checksum and segmentation metadata for forwarding. |
-| `Reader::recv_packet` | Copies one packet, splitting segments and completing partial checksums. If the buffer is too small, retry with a larger one. |
-| `LentFrame::into_owned` | Keeps the receive block when `block_len()` returns `Some`. Otherwise copies the frame, including frames from Wintun rings and registered io_uring buffers. |
+| `Reader::recv_packet` | Copies one packet, splitting segments and completing partial checksums during the copy. If the buffer is too small, retry with a larger one. |
+| `LentFrame::into_owned` | Copies small frames out of large blocks. Larger frames detach their block where possible. Wintun ring and io_uring registered buffers are copied. |
 | `Writer::send_pieces` | Accepts a batch of headers and payload slices. Put all headers in `Pieces::head` to allow coalescing. |
 | `Writer::send_vectored` | Submits one packet in up to 1,023 nonempty `IoSlice`s with checksums already in place. |
 
-Use `LentFrame::data_mut()` for in-place edits that preserve the frame layout. `segments()` reuses the frame's memory. Finish processing each segment before requesting the next, and call `complete_checksum()` on individual packets when needed.
+### Upgrading to 0.2
+
+`segments()` now consumes the frame for in-place splitting. It also removes a `LentFrame` from its batch. Process each packet before requesting the next because the next header can overwrite bytes from the preceding packet. To split or inspect the same frame repeatedly, call `segment_views()`. It lends `Pieces` with adjusted headers and the original payload slices.
+
+`PacketSink<B, L>` stages typed items and uses `AsPacket` to preserve checksum and GSO metadata from types such as `Packet` and `OwnedFrame`. For custom types that provide `AsRef<[u8]>`, use `PacketSink::from_bytes`. Flush the sink or recover its writer and staged items with `into_parts()`.
+
+`Checksum::Valid` declares a complete, correct transport checksum. The transmit planner trusts it during coalescing. The receiving stack may still validate it. IPv4 TCP datagrams with DF set can coalesce when their IDs stay constant. Software segmentation can renumber those atomic datagrams. [RFC 6864](https://www.rfc-editor.org/rfc/rfc6864)
+
+On Unix, each asynchronous queue endpoint registers an owned descriptor on its first wait. Moving the endpoint to another Tokio runtime or between Tokio and async-io replaces the registration on its next wait.
 
 ![Receive and transmit paths through a device queue](assets/datapath.svg)
 
@@ -97,9 +106,11 @@ Use `LentFrame::data_mut()` for in-place edits that preserve the frame layout. `
 
 `BatchLimits` defaults to 1,024 input packets, 4,096 device writes and 8 MiB of encoded data per batch. The byte count includes every prefix and repeated header. `Writer::set_batch_limits` applies to future batches. The writer rejects empty frames and over-budget batches with `InvalidInput` before submitting any of their writes.
 
-`try_send` and `poll_send` can accept a batch before the device takes every write. The writer reserves retry space before submission and copies only the unwritten suffix. `pending()` reports the remaining writes and bytes. A `WouldBlock` from `try_send` means an earlier batch is still pending and the new batch was not accepted.
+`try_send` and `poll_send` can accept a batch while writes remain outstanding. The writer reserves retry space before submission and copies only the unwritten suffix. `pending()` counts buffered writes and any submissions whose completion has yet to be collected. A `WouldBlock` from `try_send` means an earlier batch still has buffered writes and the new batch was not accepted.
 
-`send` and `blocking_send` drain pending writes before returning success. A blocking call uses one deadline for both old and new writes. After a timeout or cancellation, check `pending()` and drain with `writable()` or `blocking_writable()`. A device error may follow partial submission, so replaying a whole batch can duplicate packets. `WriterStats::dropped` counts individual writes refused by the device. Keep each flow on one writer to preserve order.
+`send`, `blocking_send` and the writable methods drain buffered writes and collect driver completions where available, including overlapped writes on TAP-Windows6. A blocking send uses one deadline for the backlog and the new batch. After an error, timeout or cancellation, use `pending()` to check for outstanding writes. The writer retains the confirmed unwritten suffix of each admitted batch. Use `writable()` or `blocking_writable()` to drain it.
+
+`WriterStats::drops` distinguishes refusals, short writes, indeterminate submissions and explicit discards. `discard_buffered()` discards writes still held in user space. A handle from `observe_drop()` reports buffered writes and outstanding driver submissions after the writer is dropped. Keep each flow on one writer to preserve order.
 
 ## Platforms
 
@@ -107,35 +118,31 @@ Use `LentFrame::data_mut()` for in-place edits that preserve the frame layout. `
 | --- | --- | --- | --- |
 | Linux | `/dev/net/tun` | `/dev/net/tun` | Multiqueue, virtio headers, negotiated TCP and UDP segmentation offload |
 | Android | `VpnService` descriptor or privileged TUN | Privileged TAP | Linux TUN ABI on ARM64, ARMv7, x86 and x86-64 |
-| macOS | `utun` | `feth` pair and BPF | Batched `utun` I/O |
-| iOS | Provider-supplied `utun` descriptor | — | Address-family prefix |
+| macOS | `utun` | `feth` pair and BPF | Public socket I/O by default, optional `macos-batch` |
+| iOS | Explicitly supplied `utun` descriptor | — | Public socket I/O with an address-family prefix |
 | FreeBSD | `tun` | `tap` | Optional TCP offload on TAP |
 | NetBSD | `tun` | `tap` | Native frame I/O |
 | OpenBSD | `tun` | `tap` | `tun_hdr` checksum and TCP segmentation metadata |
 | illumos | STREAMS `tun` | — | STREAMS packet I/O |
 | Windows | Wintun | TAP-Windows6 | Wintun rings and overlapped TAP I/O |
 
-Creating and configuring interfaces usually requires network administration privileges. On Windows, supply a trusted `wintun.dll` matching the process architecture through `Builder::wintun` or place it beside the executable. TAP requires the TAP-Windows6 driver.
+Creating and configuring interfaces usually requires network administration privileges. On Windows, supply a trusted `wintun.dll` matching the process architecture through `Builder::wintun` or place it beside the executable. Wintun retries full send rings with a bounded timer backoff. TAP requires the TAP-Windows6 driver.
 
 On supported Unix backends, `Device::from_fd` takes ownership of an `OwnedFd` and sets nonblocking and close-on-exec flags. On Linux and Android, configuration requires the original network namespace, verified through `/proc/thread-self/ns/net`. When an adopted descriptor's interface cannot be verified, `index()` returns zero and operations that need the index return `Unsupported`. Packet I/O remains available.
 
+Linux and Android query rtnetlink for packet-information mode when the descriptor flags are ambiguous. Use `Device::from_fd_with_packet_information` when the caller knows the `tun_pi` mode, for example when passing a descriptor across network namespaces. `from_fd` assumes no `tun_pi` header when the kernel cannot report the mode. In packet-information mode the queue transfers the complete kernel record, including an existing virtio header.
+
 For an Android app, request VPN consent with `VpnService.prepare`, then configure addresses, routes and MTU with `VpnService.Builder`. After `establish()` succeeds, transfer the descriptor with `ParcelFileDescriptor.detachFd()`. Wrap the returned number **once** in `OwnedFd::from_raw_fd` and pass it to `Tun::from_fd`. Rust closes the descriptor on failure or when its last owner is dropped. An ordinary VPN app receives a single IP queue. TAP, extra queues and system interface configuration require additional privileges.
 
-On Linux, `Uring::Auto` falls back to direct system calls when fixed-buffer I/O is unavailable. `Uring::Required` reports setup and registration failures. An indeterminate submission disables the ring and returns an error. Small batches may use direct system calls in either mode.
+In an iOS Network Extension, use `NEPacketTunnelProvider.packetFlow` for packet I/O and pass the IP packets to `fastun::wire`. `Tun::from_packet_tunnel()` is macOS-only. The iOS build uses `recvmsg` and `sendmsg` with every Cargo feature enabled. [NEPacketTunnelFlow](https://developer.apple.com/documentation/networkextension/nepackettunnelflow)
+
+Linux uses direct I/O by default. With the `uring` feature, select `Uring::Auto` for registered-buffer receives with syscall fallback, or `Uring::Required` to surface setup failures and unsupported fixed reads. Sparse receive batches can use direct reads in either mode. Transmit uses `write` or `writev` on packet slices without staging them in a registered buffer.
 
 ## Performance
 
-### Linux TUN and transmit planning
+In a one-vCPU Linux VM, Fastun's direct I/O completed a median of 117.2 thousand UDP round trips/s with 64-byte payloads and 82.4 thousand with 1,200-byte payloads. With the same TUN configuration and bursts of 32, `tun-rs` led both cases at 143.7 and 105.9 thousand round trips/s. [Full results, including `tun` and io_uring](https://github.com/blueokanna/fastun/tree/v0.2.0/assets/benchmarks/compare)
 
-![Linux benchmark comparing two fastun builds across packet sizes, batch sizes and TUN directions](assets/performance-linux.svg)
-
-In the historical Linux tests, planning batches of 32 or 128 IP packets cost **90.5–92.5% less per packet** after optimization. Time per 1,500-byte packet through TUN and a UDP socket fell by up to **22.2%** and rose by up to **5.2%**, depending on direction and batch size. Offloads were disabled for both builds. [Batch I/O follow-up measurements](assets/benchmarks/README.md#batch-io-follow-up--批量收发复测)
-
-### IPv4 and IPv6 checksums
-
-![Windows benchmark comparing baseline and optimized IPv4 and IPv6 pseudo-header and UDP checksum costs](assets/performance-checksum.svg)
-
-The historical Windows tests measured **53.93–57.35% less time** for pseudo-header sums and **17.20–20.88% less time** for UDP checksums with a 64-byte buffer. Both charts compare Fastun builds using the median of 24 samples per case and build. [Method, raw samples and benchmark source](assets/benchmarks/README.md)
+Historical measurements include the original source, configurations and samples. [Benchmark archive](assets/benchmarks/README.md)
 
 ### Measure TCP and UDP on your host
 
@@ -166,6 +173,7 @@ Run these commands from the repository root with the `thumbv6m-none-eabi` target
 ```sh
 cargo test --locked --all-features
 cargo test --locked --no-default-features
+cargo test --locked --no-default-features --features wire-alloc
 cargo check --locked --no-default-features --features alloc
 cargo check --locked --no-default-features --target thumbv6m-none-eabi
 cargo clippy --locked --all-targets --all-features -- -D warnings
@@ -180,16 +188,18 @@ cargo test --locked --no-default-features --features alloc --test native -- --ig
 cargo test --locked --all-features --test native --test device --test tap --test kernel -- --ignored --test-threads=1
 ```
 
-The Android test app requests authorization through the system VPN dialog, passes a `VpnService` descriptor to the Rust library, verifies IPv4 and IPv6 UDP replies and waits for the VPN to close. The emulator runs the app under its own UID with SELinux enforcing. The Android 15 x86-64 image runs ARM64 app libraries through its native bridge. Privileged TUN and TAP tests run in a private network namespace, including 32-bit tests linked with static Bionic. [Test app](https://github.com/blueokanna/fastun/blob/main/tests/nostd/android/Main.java) · [Rust library](https://github.com/blueokanna/fastun/blob/main/tests/nostd/src/vpn.rs) · [Emulator script](https://github.com/blueokanna/fastun/blob/main/.github/scripts/android.sh)
+The Android test app requests authorization through the system VPN dialog, passes a `VpnService` descriptor to the Rust library, verifies IPv4 and IPv6 UDP replies and waits for the VPN to close. The emulator runs the app under its own UID with SELinux enforcing. CI runs privileged TUN and TAP tests in a private network namespace, including 32-bit tests linked with static Bionic. [Test app](https://github.com/blueokanna/fastun/blob/main/tests/nostd/android/Main.java) · [Rust library](https://github.com/blueokanna/fastun/blob/main/tests/nostd/src/vpn.rs) · [Emulator script](https://github.com/blueokanna/fastun/blob/main/.github/scripts/android.sh)
 
 On Windows, set `FASTUN_WINTUN` to the absolute DLL path and select `--test windows`. See CI for the driver versions and test commands. [CI workflow](https://github.com/blueokanna/fastun/blob/main/.github/workflows/ci.yml)
 
+CI checks the iOS object's imported symbols with all features enabled. The Linux device suites test fixed-buffer receive ordering and segmentation with offload metadata. macOS and Windows device suites use native CI hosts. [CI workflow](https://github.com/blueokanna/fastun/blob/main/.github/workflows/ci.yml)
+
 ## Publishing
 
-Use `cargo package --list --locked` to inspect the archive contents and `cargo package --locked` to build and verify the `fastun` package. Tag the version from `[package].version` in the root manifest, for example `v0.1.0`. The release workflow publishes the crate after CI passes on the tagged `main` commit.
+Use `cargo package --list --locked` to inspect the archive and `cargo package --locked` to build and verify it. The release workflow checks that the tagged `main` commit passed CI and that the tag matches `[package].version`.
 
 The first upload uses the `CRATES_IO_BOOTSTRAP_TOKEN` secret in the `crates-io` GitHub environment. Give the token permission to publish new crates. For later versions, configure Trusted Publishing for `fastun` with the workflow `publish.yml` and the environment `crates-io`. Remove the bootstrap secret and revoke the token after the first upload. [Release workflow](https://github.com/blueokanna/fastun/blob/main/.github/workflows/publish.yml) · [Trusted Publishing documentation](https://crates.io/docs/trusted-publishing/)
 
 ## License
 
-Fastun is licensed under the Apache License 2.0. The package includes the original source notice for the packet engine. [License](LICENSE)
+Fastun is distributed under the Apache License 2.0. The package includes the MIT notice for the original `fastun-wire` source. [License](LICENSE) · [Third-party notice](THIRD-PARTY-NOTICES)

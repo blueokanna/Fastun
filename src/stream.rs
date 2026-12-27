@@ -1,8 +1,7 @@
 //! Readers as streams of packets and writers as sinks of packets.
 
+use std::collections::VecDeque;
 use std::io;
-use std::marker::PhantomData;
-use std::ops::Range;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
@@ -10,9 +9,9 @@ use bytes::BytesMut;
 use futures_core::Stream;
 use futures_sink::Sink;
 
-use crate::Packet;
 use crate::io::{Reader, Writer};
 use crate::layer::{Ip, Layer};
+use crate::{OwnedFrame, Packet};
 
 /// Room kept ahead for one packet: the largest frame a reader holds, an IPv6 packet of 65,535
 /// bytes of payload and its header behind an Ethernet header and VLAN tags, rounded up.
@@ -60,9 +59,15 @@ impl<L: Layer> Stream for PacketStream<L> {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<io::Result<BytesMut>>> {
         let this = self.get_mut();
-        if this.block.len() < PACKET {
-            this.block = BytesMut::zeroed(BLOCK);
+        let needed = match ready!(this.reader.poll_packet_len(cx)) {
+            Ok(length) => length,
+            Err(error) => return Poll::Ready(Some(Err(error))),
+        };
+        this.block.clear();
+        if this.block.capacity() < needed && !this.block.try_reclaim(needed) {
+            this.block = BytesMut::with_capacity(BLOCK.max(needed));
         }
+        this.block.resize(needed, 0);
         let length = match ready!(this.reader.poll_recv_packet(cx, &mut this.block)) {
             Ok(length) => length,
             Err(error) => return Poll::Ready(Some(Err(error))),
@@ -71,25 +76,84 @@ impl<L: Layer> Stream for PacketStream<L> {
     }
 }
 
-/// A sink for ordinary packets with unverified checksums. Staging follows the writer's batch
-/// limits and accepts a maximum of 64 packets, each up to 65,664 bytes or the device's limit.
+/// Provides the bytes and offload metadata of an item submitted to a [`PacketSink`].
+pub trait AsPacket {
+    /// The packet. Its bytes and metadata must stay stable while the item is staged.
+    fn as_packet(&self) -> Packet<'_>;
+}
+
+impl AsPacket for Packet<'_> {
+    fn as_packet(&self) -> Packet<'_> {
+        *self
+    }
+}
+
+impl AsPacket for OwnedFrame {
+    fn as_packet(&self) -> Packet<'_> {
+        self.packet()
+    }
+}
+
+impl<T: AsPacket + ?Sized> AsPacket for &T {
+    fn as_packet(&self) -> Packet<'_> {
+        T::as_packet(self)
+    }
+}
+
+impl<const N: usize> AsPacket for [u8; N] {
+    fn as_packet(&self) -> Packet<'_> {
+        Packet::new(self)
+    }
+}
+
+macro_rules! byte_packets {
+    ($($type:ty),+ $(,)?) => {$(
+        impl AsPacket for $type {
+            fn as_packet(&self) -> Packet<'_> {
+                Packet::new(self.as_ref())
+            }
+        }
+    )+};
+}
+byte_packets!([u8], Vec<u8>, Box<[u8]>, bytes::Bytes, BytesMut);
+
+struct Staged<B> {
+    item: B,
+    writes: usize,
+    wire_bytes: usize,
+}
+
+/// A sink that stages up to 64 packet items and preserves their checksum and GSO metadata.
+#[must_use = "flush the sink before dropping staged packets"]
 pub struct PacketSink<B, L: Layer = Ip> {
     writer: Writer<L>,
-    bytes: Vec<u8>,
-    packets: Vec<Range<usize>>,
-    item: PhantomData<fn(B)>,
+    packets: VecDeque<Staged<B>>,
+    view: fn(&B) -> Packet<'_>,
 }
 
 impl<B, L: Layer> Unpin for PacketSink<B, L> {}
 
-impl<B: AsRef<[u8]>, L: Layer> PacketSink<B, L> {
+impl<B: AsPacket, L: Layer> PacketSink<B, L> {
     /// A sink that writes with `writer`.
     pub fn new(writer: Writer<L>) -> PacketSink<B, L> {
+        Self::with_view(writer, B::as_packet)
+    }
+}
+
+impl<B, L: Layer> PacketSink<B, L> {
+    /// A sink that treats each item as an ordinary packet with an unverified checksum.
+    pub fn from_bytes(writer: Writer<L>) -> Self
+    where
+        B: AsRef<[u8]>,
+    {
+        Self::with_view(writer, |item| Packet::new(item.as_ref()))
+    }
+
+    fn with_view(writer: Writer<L>, view: fn(&B) -> Packet<'_>) -> Self {
         PacketSink {
             writer,
-            bytes: Vec::new(),
-            packets: Vec::new(),
-            item: PhantomData,
+            packets: VecDeque::new(),
+            view,
         }
     }
 
@@ -103,85 +167,89 @@ impl<B: AsRef<[u8]>, L: Layer> PacketSink<B, L> {
         &mut self.writer
     }
 
-    /// The writer back. Packets gathered and not flushed are lost.
-    pub fn into_inner(self) -> Writer<L> {
-        self.writer
+    /// Returns the writer and the staged items it has yet to accept, in their original order.
+    pub fn into_parts(self) -> (Writer<L>, impl Iterator<Item = B>) {
+        (
+            self.writer,
+            self.packets.into_iter().map(|packet| packet.item),
+        )
     }
 
-    fn poll_write(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        ready!(self.writer.poll_writable(cx))?;
-        if !self.packets.is_empty() {
+    fn batch_len(&self) -> usize {
+        let limits = self.writer.batch_limits();
+        let (mut writes, mut bytes) = (0usize, 0usize);
+        let count = self
+            .packets
+            .iter()
+            .take(limits.max_packets)
+            .take_while(|packet| {
+                writes = writes.saturating_add(packet.writes);
+                bytes = bytes.saturating_add(packet.wire_bytes);
+                writes <= limits.max_writes && bytes <= limits.max_wire_bytes
+            })
+            .count();
+        // A caller can change the writer's limits after staging. Submit the first item alone
+        // in that case so validation reports the new limit and leaves the item recoverable.
+        count.max(1)
+    }
+
+    fn poll_submit(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while !self.packets.is_empty() {
             let mut packets = [Packet::new(&[]); BATCH];
-            let batch = &mut packets[..self.packets.len()];
-            for (packet, span) in batch.iter_mut().zip(&self.packets) {
-                *packet = Packet::new(&self.bytes[span.clone()]);
+            let count = self.batch_len();
+            let batch = &mut packets[..count];
+            for (packet, staged) in batch.iter_mut().zip(&self.packets) {
+                *packet = (self.view)(&staged.item);
             }
-            let handed = self.writer.try_send(batch);
-            self.packets.clear();
-            self.bytes.clear();
-            handed?;
+            let before = self.writer.stats().packets;
+            let result = ready!(self.writer.poll_send(cx, batch));
+            if result.is_ok() || self.writer.stats().packets != before {
+                self.packets.drain(..count);
+            }
+            result?;
         }
-        self.writer.poll_writable(cx)
+        Poll::Ready(Ok(()))
     }
 }
 
-impl<B: AsRef<[u8]>, L: Layer> Sink<B> for PacketSink<B, L> {
+impl<B, L: Layer> Sink<B> for PacketSink<B, L> {
     type Error = io::Error;
 
     fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        let takes = this.writer.takes();
-        let limits = this.writer.batch_limits();
-        let prefix = takes.framing.prefix.len();
-        let total = this.bytes.len().saturating_add(this.packets.len() * prefix);
-        let next = takes
-            .max_frame
-            .min(PACKET)
-            .saturating_add(prefix)
-            .min(limits.max_wire_bytes);
-        if !this.packets.is_empty()
-            && (this.packets.len() >= limits.max_packets.min(limits.max_writes).min(BATCH)
-                || next > limits.max_wire_bytes.saturating_sub(total))
-        {
-            ready!(this.poll_write(cx))?;
+        if this.packets.len() == BATCH || this.packets.len() > this.batch_len() {
+            return this.poll_submit(cx);
         }
         Poll::Ready(Ok(()))
     }
 
     fn start_send(self: Pin<&mut Self>, item: B) -> io::Result<()> {
         let this = self.get_mut();
-        let takes = this.writer.takes();
-        let limits = this.writer.batch_limits();
-        let bytes = item.as_ref();
-        let count = this.packets.len() + 1;
-        // Reject a malformed item before it can invalidate packets already staged.
-        let encoded = takes.vectored(limits, &[bytes])?.wire_bytes();
-        let staged = this.bytes.len() + this.packets.len() * takes.framing.prefix.len();
-        if bytes.len() > PACKET
-            || count > limits.max_packets.min(limits.max_writes).min(BATCH)
-            || encoded > limits.max_wire_bytes.saturating_sub(staged)
-        {
+        let packet = (this.view)(&item);
+        if this.packets.len() == BATCH || packet.data.len() > PACKET {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "packet exceeds the sink's staging limit",
             ));
         }
-        this.bytes
-            .try_reserve(bytes.len())
-            .map_err(io::Error::other)?;
+        let (writes, wire_bytes) = this.writer.packet_cost(packet)?;
         this.packets.try_reserve(1).map_err(io::Error::other)?;
-        let start = this.bytes.len();
-        this.bytes.extend_from_slice(bytes);
-        this.packets.push(start..this.bytes.len());
+        this.packets.push_back(Staged {
+            item,
+            writes,
+            wire_bytes,
+        });
         Ok(())
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.get_mut().poll_write(cx)
+        let this = self.get_mut();
+        ready!(this.poll_submit(cx))?;
+        this.writer.poll_writable(cx)
     }
 
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.get_mut().poll_write(cx)
+        self.poll_flush(cx)
     }
 }
 
@@ -194,7 +262,7 @@ impl<L: Layer> Reader<L> {
 
 impl<L: Layer> Writer<L> {
     /// The writer as a sink of packets of type `B`.
-    pub fn into_sink<B: AsRef<[u8]>>(self) -> PacketSink<B, L> {
+    pub fn into_sink<B: AsPacket>(self) -> PacketSink<B, L> {
         PacketSink::new(self)
     }
 }

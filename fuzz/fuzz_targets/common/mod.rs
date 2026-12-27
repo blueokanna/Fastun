@@ -35,7 +35,7 @@ pub fn read(framing: Framing, bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
     let mut raw = bytes.to_vec();
     let decoded = framing.decode(&mut raw)?;
     let data = &mut raw[decoded.start..decoded.start + decoded.len];
-    let mut frame = Frame::trusted(data, decoded.link, decoded.checksum, decoded.gso);
+    let frame = Frame::trusted(data, decoded.link, decoded.checksum, decoded.gso);
     let mut segments = frame.segments();
     let mut out = Vec::new();
     while let Some(mut packet) = segments.next() {

@@ -644,15 +644,17 @@ impl Planner<'_> {
         }
         let first = packets[write.first as usize].head();
         let ip = info.link;
-        // A segment that is cut again numbers its IPv4 packets one after the other from the first.
         let same_ip = if info.v6 {
             first[ip..ip + 4] == data[ip..ip + 4] && first[ip + 7] == data[ip + 7]
         } else {
+            let first_id = read_u16(first, ip + 4);
+            let id = read_u16(data, ip + 4);
+            // RFC 6864 assigns no fragmentation meaning to the ID of an atomic datagram.
+            let atomic_tcp = info.tcp && first[ip + 6] & 0x40 != 0;
             first[ip + 1] == data[ip + 1]
                 && first[ip + 6] & 0xe0 == data[ip + 6] & 0xe0
                 && first[ip + 8] == data[ip + 8]
-                && read_u16(data, ip + 4)
-                    == read_u16(first, ip + 4).wrapping_add(write.count as u16)
+                && (id == first_id.wrapping_add(write.count as u16) || atomic_tcp && id == first_id)
         };
         if !same_ip || first[..ip] != data[..ip] {
             return false;
@@ -1202,7 +1204,7 @@ mod tests {
         let (checksum, gso) = header
             .describe(&data, Some(0))
             .expect("a header the kernel accepts");
-        let mut frame = Frame::new(&mut data, checksum, gso).expect("a frame the kernel accepts");
+        let frame = Frame::new(&mut data, checksum, gso).expect("a frame the kernel accepts");
         let mut segments = frame.segments();
         let mut out = Vec::new();
         while let Some(mut packet) = segments.next() {
@@ -1288,7 +1290,7 @@ mod tests {
                 segment_size: 1400,
                 header_len: ip_len + 32,
             };
-            let mut frame = Frame::new(&mut data, checksum, Some(gso)).unwrap();
+            let frame = Frame::new(&mut data, checksum, Some(gso)).unwrap();
             let mut segments = frame.segments();
             let mut out = Vec::new();
             while let Some(mut packet) = segments.next() {
@@ -1381,7 +1383,7 @@ mod tests {
                     continue;
                 }
                 let (checksum, gso) = header.describe(&data, link_len(&data)).unwrap();
-                let mut frame = Frame::new_ethernet(&mut data, checksum, gso).unwrap();
+                let frame = Frame::new_ethernet(&mut data, checksum, gso).unwrap();
                 let mut segments = frame.segments();
                 while let Some(mut packet) = segments.next() {
                     packet.complete_checksum();
@@ -1516,12 +1518,14 @@ mod tests {
         }
     }
 
-    /// A segment that is cut again numbers its IPv4 packets one after the other from the first:
-    /// packets numbered otherwise, such as with the zero of RFC 6864 or at random, are not
-    /// joined, so that they come out as they went in.
     #[test]
-    fn ipv4_packets_join_while_their_identifications_count_up() {
-        for ids in [[0, 0, 0], [0x1234, 0x0815, 0xbeef], [0xfffe, 0xffff, 0]] {
+    fn ipv4_tcp_can_join_consecutive_ids_or_atomic_packets_with_constant_ids() {
+        for (ids, df, joined) in [
+            ([0, 0, 0], true, true),
+            ([0, 0, 0], false, false),
+            ([0x1234, 0x0815, 0xbeef], true, false),
+            ([0xfffe, 0xffff, 0], false, true),
+        ] {
             let mut flow = Flow::tcp(false);
             let mut seq = 7;
             let packets: Vec<Vec<u8>> = ids
@@ -1529,7 +1533,11 @@ mod tests {
                 .enumerate()
                 .map(|(index, id)| {
                     flow.id = *id;
-                    let packet = flow.packet(seq, &payload(index as u32, 1000));
+                    let mut packet = flow.packet(seq, &payload(index as u32, 1000));
+                    if !df {
+                        packet[6] &= !0x40;
+                        ipv4_header_checksum(&mut packet[..20]);
+                    }
                     seq += 1000;
                     packet
                 })
@@ -1539,13 +1547,19 @@ mod tests {
                 .map(|p| Packet::new(p).with_checksum(Checksum::Valid))
                 .collect();
             let plan = planned(&virtio(true, false), &views);
-            let counting = ids[1] == ids[0].wrapping_add(1);
             assert_eq!(
                 counts(&plan),
-                if counting { vec![3] } else { vec![1, 1, 1] },
+                if joined { vec![3] } else { vec![1, 1, 1] },
                 "identifications {ids:?}"
             );
-            assert_eq!(written(&plan, &views), packets, "identifications {ids:?}");
+            let mut expected = packets.clone();
+            if joined && ids[0] == ids[1] {
+                for (index, packet) in expected.iter_mut().enumerate() {
+                    write_u16(packet, 4, ids[0].wrapping_add(index as u16));
+                    ipv4_header_checksum(&mut packet[..20]);
+                }
+            }
+            assert_eq!(written(&plan, &views), expected, "identifications {ids:?}");
         }
     }
 

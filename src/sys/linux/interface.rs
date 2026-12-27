@@ -133,6 +133,20 @@ impl Interface {
         request(&mut Netlink::new()?, index)
     }
 
+    pub(super) fn packet_information(&self) -> Result<Option<bool>> {
+        match self.netlink(Netlink::tun_packet_information) {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::PermissionDenied | ErrorKind::Unsupported
+                ) =>
+            {
+                Ok(None)
+            }
+            result => result,
+        }
+    }
+
     pub fn name(&self) -> Result<String> {
         let mut name = [0 as libc::c_char; libc::IF_NAMESIZE];
         // SAFETY: `name` holds the longest name and its NUL.

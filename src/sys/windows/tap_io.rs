@@ -11,10 +11,7 @@ use std::task::{Context, Poll};
 use std::time::Instant;
 
 use crate::wire::{Framing, Prefix, Takes, Writes, gather_into};
-use windows_sys::Win32::Foundation::{
-    ERROR_DEVICE_NOT_CONNECTED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE, ERROR_IO_PENDING,
-    ERROR_OPERATION_ABORTED, HANDLE,
-};
+use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, ERROR_OPERATION_ABORTED, HANDLE};
 use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
@@ -22,7 +19,7 @@ use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
 use super::tap::Tap;
 use super::wait::{Event, Signal, Watch, signalled, wait};
 use crate::block::Memory;
-use crate::io::{Filled, Loan, Loans, ReaderStats, Wait, WriterStats};
+use crate::io::{Filled, Loan, Loans, PendingWrites, ReaderStats, Wait, WriterStats};
 
 /// Room around the Ethernet payload the driver carries: the Ethernet header and one VLAN tag.
 const FRAME_OVERHEAD: usize = 14 + 4;
@@ -276,6 +273,7 @@ pub struct Sink {
     /// The write to use next; the oldest of the running ones is `running` writes before it.
     next: usize,
     running: usize,
+    running_bytes: usize,
     /// The largest frame the driver takes.
     frame: usize,
     watch: Watch,
@@ -293,6 +291,7 @@ impl Sink {
             writes,
             next: 0,
             running: 0,
+            running_bytes: 0,
             frame,
             watch: Watch::new()?,
         })
@@ -315,42 +314,32 @@ impl Sink {
             )
         };
         stats.calls += 1;
-        if let Err(error) = write.submitted(started, size) {
-            stats.dropped += 1;
-            let gone = [
-                ERROR_INVALID_HANDLE,
-                ERROR_DEVICE_NOT_CONNECTED,
-                ERROR_FILE_NOT_FOUND,
-            ]
-            .map(|code| code as i32);
-            return if error
-                .raw_os_error()
-                .is_some_and(|code| gone.contains(&code))
-            {
-                Err(error)
-            } else {
-                Ok(())
-            };
-        }
+        write.submitted(started, size)?;
         self.next = (self.next + 1) % self.writes.len();
         self.running += 1;
+        self.running_bytes += size;
         Ok(())
     }
 
     /// Collects the writes that finished, oldest first; a write the driver refused counts as
     /// dropped.
-    fn reap(&mut self, stats: &mut WriterStats) -> Result<()> {
+    fn reap_completed(&mut self, stats: &mut WriterStats) -> Result<()> {
         let handle = self.tap.handle();
         while self.running > 0 {
             let write = &mut self.writes[self.oldest()];
             if !write.finished()? {
                 break;
             }
+            self.running_bytes -= write.in_flight.expect("a running transfer has a length");
             let result = write.complete(handle);
             self.running -= 1;
             match result {
                 Ok((moved, submitted)) if moved == submitted => stats.writes += 1,
-                _ => stats.dropped += 1,
+                Ok(_) => stats.dropped(|drops| &mut drops.short_write, 1),
+                Err(error) => {
+                    stats.dropped(|drops| &mut drops.driver, 1);
+                    return Err(error);
+                }
             }
         }
         Ok(())
@@ -392,21 +381,34 @@ impl crate::io::Sink for Sink {
         }
     }
 
+    fn pending(&self) -> PendingWrites {
+        PendingWrites {
+            writes: self.running,
+            wire_bytes: self.running_bytes,
+        }
+    }
+
+    fn reap(&mut self, stats: &mut WriterStats) -> Result<()> {
+        self.watch.disarm();
+        self.reap_completed(stats)
+    }
+
     /// Copies each write into the buffer of a free transfer and starts it, until every transfer
     /// runs.
-    fn write(&mut self, list: &impl Writes, stats: &mut WriterStats) -> Result<usize> {
-        self.watch.disarm();
-        self.reap(stats)?;
+    fn write(&mut self, list: &impl Writes, stats: &mut WriterStats) -> crate::io::Submission {
+        self.reap(stats)
+            .map_err(|error| crate::io::SubmitError::new(0, error))?;
         for index in 0..list.count() {
+            let failure = |error| crate::io::SubmitError::new(index, error);
             if self.running == self.writes.len() {
-                self.reap(stats)?;
+                self.reap_completed(stats).map_err(failure)?;
                 if self.running == self.writes.len() {
                     return Ok(index);
                 }
             }
             let buffer = self.writes[self.next].buffer();
-            let size = gather_into(list, index, buffer)?;
-            self.start(size, stats)?;
+            let size = gather_into(list, index, buffer).map_err(|error| failure(error.into()))?;
+            self.start(size, stats).map_err(failure)?;
         }
         Ok(list.count())
     }

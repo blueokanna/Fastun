@@ -2,10 +2,7 @@
 
 #![allow(non_camel_case_types)]
 
-use libc::{
-    c_char, c_int, c_uint, c_ulong, c_void, iovec, size_t, sockaddr, sockaddr_in6, socklen_t,
-    ssize_t,
-};
+use libc::{c_char, c_int, c_ulong, c_void, iovec, size_t, sockaddr, sockaddr_in6, socklen_t};
 
 pub const AF_SYSTEM: c_int = 32;
 pub const PF_SYSTEM: c_int = AF_SYSTEM;
@@ -226,9 +223,20 @@ mod feth {
     pub const SIOCLL_START: c_ulong = ioc(IOC_INOUT, b'i', 130, size_of::<super::in6_aliasreq>());
 }
 
+#[cfg(all(target_os = "macos", feature = "macos-batch"))]
 unsafe extern "C" {
-    pub fn recvmsg_x(s: c_int, msgp: *mut msghdr_x, cnt: c_uint, flags: c_int) -> ssize_t;
-    pub fn sendmsg_x(s: c_int, msgp: *const msghdr_x, cnt: c_uint, flags: c_int) -> ssize_t;
+    pub fn recvmsg_x(
+        s: c_int,
+        msgp: *mut msghdr_x,
+        cnt: libc::c_uint,
+        flags: c_int,
+    ) -> libc::ssize_t;
+    pub fn sendmsg_x(
+        s: c_int,
+        msgp: *const msghdr_x,
+        cnt: libc::c_uint,
+        flags: c_int,
+    ) -> libc::ssize_t;
 }
 
 #[cfg(test)]

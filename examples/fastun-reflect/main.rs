@@ -214,7 +214,7 @@ mod fastun_backend {
                 }
                 Mode::Split => {
                     let mut used = 0;
-                    for mut frame in batch.frames() {
+                    for frame in batch.frames() {
                         let mut segments = frame.segments();
                         while let Some(mut segment) = segments.next() {
                             let checksum = segment.checksum();

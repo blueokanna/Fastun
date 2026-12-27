@@ -7,94 +7,72 @@ use crate::os::fd::{OwnedFd, RawFd};
 use crate::os::{self as io, ErrorKind, Instant, Mutex, lock};
 use alloc::{ffi::CString, format, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
-#[cfg(any(feature = "tokio", feature = "async-io"))]
-use std::os::fd::{AsFd, BorrowedFd};
 #[cfg(feature = "std")]
 use std::os::fd::{AsRawFd, FromRawFd};
 #[cfg(feature = "std")]
 use std::task::{Context, Poll};
 
-/// A descriptor number for a reactor, which watches the descriptor but does not own it: the
-/// queue does, and drops the reactor first.
-#[cfg(any(feature = "tokio", feature = "async-io"))]
-pub(crate) struct Watched(RawFd);
-
-#[cfg(any(feature = "tokio", feature = "async-io"))]
-impl AsRawFd for Watched {
-    fn as_raw_fd(&self) -> RawFd {
-        self.0
-    }
-}
-
-#[cfg(any(feature = "tokio", feature = "async-io"))]
-impl AsFd for Watched {
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        // SAFETY: the queue keeps the descriptor open for as long as the reactor exists.
-        unsafe { BorrowedFd::borrow_raw(self.0) }
-    }
-}
-
-/// The reactor that wakes a queue's reader and writer: Tokio's inside a Tokio runtime,
-/// async-io's elsewhere.
 #[cfg(feature = "std")]
-pub(crate) enum Reactor {
+enum Reactor {
     #[cfg(feature = "tokio")]
-    Tokio(tokio::io::unix::AsyncFd<Watched>),
+    Tokio(tokio::io::unix::AsyncFd<OwnedFd>),
     #[cfg(feature = "async-io")]
-    AsyncIo(async_io::Async<Watched>),
+    AsyncIo(async_io::Async<OwnedFd>),
 }
 
-/// What a reactor watches a descriptor for.
 #[cfg(feature = "std")]
-#[derive(Clone, Copy)]
-enum Watches {
-    /// Readability: the descriptor never reports writability.
-    #[cfg(target_os = "macos")]
-    Read,
-    /// Readability and writability: the descriptor of a queue's reader and its first writer.
-    Both,
-    /// Writability: the descriptor of one more writer.
-    Write,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Driver {
+    #[cfg(feature = "tokio")]
+    Tokio(tokio::runtime::Id),
+    #[cfg(feature = "async-io")]
+    AsyncIo,
 }
+
+#[cfg(feature = "std")]
+impl Driver {
+    fn current() -> io::Result<Self> {
+        #[cfg(feature = "tokio")]
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            return Ok(Self::Tokio(handle.id()));
+        }
+        #[cfg(feature = "async-io")]
+        return Ok(Self::AsyncIo);
+        #[cfg(not(feature = "async-io"))]
+        Err(io::Error::new(ErrorKind::Unsupported, crate::NO_RUNTIME))
+    }
+
+    fn register(self, fd: OwnedFd, write: bool) -> io::Result<Reactor> {
+        #[cfg(not(feature = "tokio"))]
+        let _ = write;
+        #[cfg(not(any(feature = "tokio", feature = "async-io")))]
+        let _ = fd;
+        match self {
+            #[cfg(feature = "tokio")]
+            Self::Tokio(_) => {
+                use tokio::io::Interest;
+                let interest = if write {
+                    Interest::WRITABLE
+                } else {
+                    Interest::READABLE
+                };
+                // SAFETY: an owned duplicate keeps the registered descriptor valid and stable.
+                let fd = unsafe { tokio::io::unix::AsyncFd::register_with_interest(fd, interest) }
+                    .map_err(|error| error.into_parts().1)?;
+                Ok(Reactor::Tokio(fd))
+            }
+            #[cfg(feature = "async-io")]
+            Self::AsyncIo => async_io::Async::new_nonblocking(fd).map(Reactor::AsyncIo),
+        }
+    }
+}
+
+#[cfg(all(feature = "tokio", any(target_os = "linux", target_os = "android")))]
+type ErrorWait = core::pin::Pin<alloc::boxed::Box<dyn Future<Output = io::Result<()>> + Send>>;
 
 #[cfg(feature = "std")]
 impl Reactor {
-    /// Watches `fd` for what `watches` says.
-    fn new(fd: RawFd, watches: Watches) -> io::Result<Reactor> {
-        #[cfg(feature = "tokio")]
-        if tokio::runtime::Handle::try_current().is_ok() {
-            use tokio::io::Interest;
-            let interest = match watches {
-                #[cfg(target_os = "macos")]
-                Watches::Read => Interest::READABLE,
-                Watches::Both => Interest::READABLE | Interest::WRITABLE,
-                Watches::Write => Interest::WRITABLE,
-            };
-            // SAFETY: the queue keeps the descriptor open, and does not change what it refers
-            // to, for as long as the reactor that holds the registration.
-            let fd =
-                unsafe { tokio::io::unix::AsyncFd::register_with_interest(Watched(fd), interest) }
-                    .map_err(|error| error.into_parts().1)?;
-            return Ok(Reactor::Tokio(fd));
-        }
-        // async-io watches for readability or writability only while a task waits for it.
-        let _ = watches;
-        #[cfg(feature = "async-io")]
-        return Ok(Reactor::AsyncIo(async_io::Async::new_nonblocking(
-            Watched(fd),
-        )?));
-        #[cfg(not(feature = "async-io"))]
-        {
-            let _ = fd;
-            Err(io::Error::new(ErrorKind::Unsupported, crate::NO_RUNTIME))
-        }
-    }
-
-    /// Resolves once the descriptor may be readable, or writable with `write`, after an attempt
-    /// found it was not. What the reactor remembered of its readiness is used up by the call,
-    /// so an attempt has to follow: Tokio forgets only what it saw before this call, and an
-    /// attempt made after it meets everything that came before.
-    pub fn poll_ready(&self, cx: &mut Context<'_>, write: bool) -> Poll<io::Result<()>> {
+    fn poll_ready(&self, cx: &mut Context<'_>, write: bool) -> Poll<io::Result<()>> {
         #[cfg(not(any(feature = "tokio", feature = "async-io")))]
         let _ = (cx, write);
         match *self {
@@ -119,20 +97,21 @@ impl Reactor {
         }
     }
 
-    /// Resolves once the descriptor reports an error condition, which a TUN device whose
-    /// interface was deleted reports instead of readability.
     #[cfg(all(feature = "tokio", any(target_os = "linux", target_os = "android")))]
-    pub fn gone(self: Arc<Reactor>) -> Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send>>> {
+    fn gone(self: Arc<Self>) -> Option<ErrorWait> {
         self.tokio()?;
         Some(Box::pin(async move {
-            if let Some(fd) = self.tokio() {
-                let _ = fd.ready(tokio::io::Interest::ERROR).await;
-            }
+            let _error = self
+                .tokio()
+                .expect("Tokio registration")
+                .ready(tokio::io::Interest::ERROR)
+                .await?;
+            Ok(())
         }))
     }
 
     #[cfg(all(feature = "tokio", any(target_os = "linux", target_os = "android")))]
-    fn tokio(&self) -> Option<&tokio::io::unix::AsyncFd<Watched>> {
+    fn tokio(&self) -> Option<&tokio::io::unix::AsyncFd<OwnedFd>> {
         match self {
             Reactor::Tokio(fd) => Some(fd),
             #[cfg(feature = "async-io")]
@@ -141,98 +120,35 @@ impl Reactor {
     }
 }
 
-/// A queue's descriptor, and the reactor that watches it once a reader or writer first waits
-/// asynchronously.
 pub(crate) struct Queue {
-    #[cfg(feature = "std")]
-    reactor: Mutex<Option<Arc<Reactor>>>,
     fd: OwnedFd,
-    /// What the reactor watches the descriptor for.
-    #[cfg(feature = "std")]
-    watches: Watches,
 }
 
 impl Queue {
     pub fn new(fd: OwnedFd) -> Queue {
-        Queue {
-            #[cfg(feature = "std")]
-            reactor: Mutex::new(None),
-            fd,
-            #[cfg(feature = "std")]
-            watches: Watches::Both,
-        }
+        Queue { fd }
     }
 
-    /// A queue whose descriptor reports only readability, such as a BPF device, whose writes
-    /// never wait.
-    #[cfg(target_os = "macos")]
-    pub fn read_only_readiness(fd: OwnedFd) -> Queue {
-        Queue {
-            watches: Watches::Read,
-            ..Queue::new(fd)
-        }
-    }
-
-    /// The same queue behind a descriptor of its own, for one more writer. A reactor wakes one
-    /// task that waits to write on a descriptor, so every writer that may wait at the same
-    /// time as another has its own descriptor and its own reactor, which watches for
-    /// writability alone: frames that arrive do not wake it.
-    pub fn for_writer(&self) -> io::Result<Queue> {
-        #[cfg(feature = "std")]
-        let watches = match self.watches {
-            // Such a queue's writers never wait.
-            #[cfg(target_os = "macos")]
-            Watches::Read => Watches::Read,
-            Watches::Both | Watches::Write => Watches::Write,
-        };
-        Ok(Queue {
-            #[cfg(feature = "std")]
-            reactor: Mutex::new(None),
-            fd: self.fd.try_clone()?,
-            #[cfg(feature = "std")]
-            watches,
-        })
+    fn duplicate(&self) -> io::Result<OwnedFd> {
+        self.fd.try_clone()
     }
 
     pub fn raw_fd(&self) -> RawFd {
         self.fd.as_raw_fd()
     }
 
-    /// The descriptor, after the reactor let go of it.
     pub fn into_fd(self) -> OwnedFd {
-        #[cfg(feature = "std")]
-        drop(self.reactor);
         self.fd
-    }
-
-    /// The reactor, set up on the first call.
-    #[cfg(feature = "std")]
-    pub fn reactor(&self) -> io::Result<Arc<Reactor>> {
-        let mut slot = self.reactor.lock().expect("queue reactor");
-        if let Some(reactor) = &*slot {
-            return Ok(reactor.clone());
-        }
-        let reactor = Arc::new(Reactor::new(self.fd.as_raw_fd(), self.watches)?);
-        *slot = Some(reactor.clone());
-        Ok(reactor)
     }
 }
 
-/// One end of a queue: its descriptor and how that end waits for it. The fields that hold the
-/// reactor come before the queue, which may be this end's alone: the reactor lets go of the
-/// descriptor before the descriptor is closed.
+/// One end of a queue with an independent readiness registration.
 pub(crate) struct Port {
-    /// Resolves when the interface is deleted: the queue then reports only an error condition,
-    /// which Tokio's readability does not cover.
     #[cfg(all(feature = "tokio", any(target_os = "linux", target_os = "android")))]
-    gone: Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send>>>,
-    /// The queue's reactor, looked up when the end first waits asynchronously.
+    gone: Option<ErrorWait>,
     #[cfg(feature = "std")]
-    reactor: Option<Arc<Reactor>>,
-    /// The writing end.
+    reactor: Option<(Driver, Arc<Reactor>)>,
     write: bool,
-    /// The queue reported the error condition. The kernel reports it a moment before reads
-    /// fail, and nothing after: from then on every wait is over at once, until a read fails.
     #[cfg(all(feature = "tokio", any(target_os = "linux", target_os = "android")))]
     going: bool,
     queue: Arc<Queue>,
@@ -252,9 +168,11 @@ impl Port {
         }
     }
 
-    /// One more writing end of the same queue, behind a descriptor of its own.
     pub fn for_writer(&self) -> io::Result<Port> {
-        Ok(Port::new(Arc::new(self.queue.for_writer()?), true))
+        Ok(Port::new(
+            Arc::new(Queue::new(self.queue.duplicate()?)),
+            true,
+        ))
     }
 
     pub fn fd(&self) -> RawFd {
@@ -264,30 +182,37 @@ impl Port {
     /// [`crate::io::Wait::poll_ready`] for this end.
     #[cfg(feature = "std")]
     pub fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.reactor.is_none() {
-            let reactor = self.queue.reactor()?;
+        let driver = Driver::current()?;
+        if self
+            .reactor
+            .as_ref()
+            .is_none_or(|(bound, _)| *bound != driver)
+        {
+            let reactor = Arc::new(driver.register(self.queue.duplicate()?, self.write)?);
             #[cfg(all(feature = "tokio", any(target_os = "linux", target_os = "android")))]
-            if !self.write {
+            {
                 self.gone = reactor.clone().gone();
+                self.going = false;
             }
-            self.reactor = Some(reactor);
+            self.reactor = Some((driver, reactor));
         }
         #[cfg(all(feature = "tokio", any(target_os = "linux", target_os = "android")))]
         {
             if let Some(gone) = &mut self.gone
-                && gone.as_mut().poll(cx).is_ready()
+                && let Poll::Ready(result) = gone.as_mut().poll(cx)
             {
                 self.gone = None;
+                result?;
                 self.going = true;
             }
             if self.going {
-                // An attempt that follows meets the error, at once or a moment later.
                 return Poll::Ready(Ok(()));
             }
         }
         self.reactor
             .as_ref()
             .expect("the reactor was looked up")
+            .1
             .poll_ready(cx, self.write)
     }
 
@@ -579,6 +504,37 @@ mod tests {
             ErrorKind::TimedOut,
             "a reset interrupt lets waits go on"
         );
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn a_queue_end_can_wait_on_a_new_runtime_after_the_old_one_shuts_down() {
+        use std::os::unix::net::UnixDatagram;
+        use std::time::Duration;
+
+        let (receiver, sender) = UnixDatagram::pair().unwrap();
+        receiver.set_nonblocking(true).unwrap();
+        let mut port = Port::new(Arc::new(Queue::new(receiver.into())), false);
+        for byte in [11u8, 22] {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            sender.send(&[byte]).unwrap();
+            runtime.block_on(async {
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    std::future::poll_fn(|cx| port.poll_ready(cx)),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            });
+            let mut received = 0u8;
+            // SAFETY: the descriptor is live and received is writable for one byte.
+            let count = unsafe { libc::read(port.fd(), (&raw mut received).cast(), 1) };
+            assert_eq!((count, received), (1, byte));
+        }
     }
 
     #[cfg(feature = "tokio")]

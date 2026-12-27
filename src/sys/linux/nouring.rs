@@ -2,11 +2,9 @@
 
 use crate::os::{Result, fd::RawFd};
 
-use crate::wire::Writes as List;
-
 use crate::device::Options;
-use crate::io::{Filled, ReaderStats, WriterStats};
-use crate::sys::unix::transport::{Each, Found, Gathered, Read, Slots, Write};
+use crate::io::{Filled, ReaderStats};
+use crate::sys::unix::transport::{Each, Found, Read, Slots};
 
 #[derive(Clone, Copy)]
 pub(super) struct Mode;
@@ -46,24 +44,5 @@ impl Read for Reads {
         frame: impl FnMut(Found<'_>),
     ) -> Filled {
         self.0.read(fd, slots, frames, stats, frame)
-    }
-}
-
-/// How a queue is written.
-pub struct Writes(Gathered);
-
-impl Writes {
-    pub(super) fn new(_uring: Mode) -> Result<Writes> {
-        Ok(Writes(Gathered::default()))
-    }
-}
-
-impl Write for Writes {
-    fn write(&mut self, fd: RawFd, list: &impl List, stats: &mut WriterStats) -> Result<usize> {
-        self.0.write(fd, list, stats)
-    }
-
-    fn try_clone(&self) -> Result<Writes> {
-        Ok(Writes(Gathered::default()))
     }
 }

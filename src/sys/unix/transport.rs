@@ -11,7 +11,7 @@ use crate::wire::{Takes, Writes};
 
 use super::{Port, Queue, Signal};
 use crate::block::{Block, Pool};
-use crate::io::{Filled, Loan, Loans, ReaderStats, Wait, WriterStats};
+use crate::io::{Filled, Loan, Loans, ReaderStats, Submission, SubmitError, Wait, WriterStats};
 
 /// The room for one frame: the largest IPv6 packet of 65,535 bytes of payload and its header,
 /// behind the longest prefix, rounded to a cache line.
@@ -140,12 +140,7 @@ pub trait Read: Send + 'static {
 pub trait Write: Send + 'static {
     /// Hands the device the writes of `list` in order, without waiting, until it takes no more,
     /// and returns how many it took.
-    fn write(
-        &mut self,
-        fd: RawFd,
-        list: &impl Writes,
-        stats: &mut WriterStats,
-    ) -> io::Result<usize>;
+    fn write(&mut self, fd: RawFd, list: &impl Writes, stats: &mut WriterStats) -> Submission;
 
     /// The same way of writing for one more writer of the queue, with memory of its own.
     fn try_clone(&self) -> io::Result<Self>
@@ -246,7 +241,7 @@ impl<T: Facts, W: Write> crate::io::Sink for Sink<T, W> {
         self.tunnel.takes()
     }
 
-    fn write(&mut self, list: &impl Writes, stats: &mut WriterStats) -> io::Result<usize> {
+    fn write(&mut self, list: &impl Writes, stats: &mut WriterStats) -> Submission {
         self.writes.write(self.port.fd(), list, stats)
     }
 
@@ -473,16 +468,13 @@ pub struct Gathered {
 
 #[cfg(not(target_vendor = "apple"))]
 impl Write for Gathered {
-    fn write(
-        &mut self,
-        fd: RawFd,
-        list: &impl Writes,
-        stats: &mut WriterStats,
-    ) -> io::Result<usize> {
+    fn write(&mut self, fd: RawFd, list: &impl Writes, stats: &mut WriterStats) -> Submission {
         for index in 0..list.count() {
             let result = self.iov.write_frame(fd, list, index, stats);
-            if let Wrote::Full = wrote(result, stats)? {
-                return Ok(index);
+            match wrote(result, stats) {
+                Ok(Wrote::Taken) => (),
+                Ok(Wrote::Full) => return Ok(index),
+                Err(error) => return Err(write_failure(index, error, stats)),
             }
         }
         Ok(list.count())
@@ -523,27 +515,27 @@ pub(crate) fn wrote(result: io::Result<()>, stats: &mut WriterStats) -> io::Resu
         stats.writes += 1;
         return Ok(Wrote::Taken);
     };
-    match error.raw_os_error() {
-        None => Err(error),
-        Some(libc::EAGAIN) => Ok(Wrote::Full),
-        Some(code) if gone(code) => Err(error),
-        _ => {
-            stats.dropped += 1;
-            Ok(Wrote::Taken)
-        }
-    }
+    let reason: fn(&mut crate::WriteDrops) -> &mut u64 = match error.raw_os_error() {
+        Some(libc::EAGAIN) => return Ok(Wrote::Full),
+        Some(libc::EINVAL | libc::EMSGSIZE) => |drops: &mut crate::WriteDrops| &mut drops.invalid,
+        Some(libc::ENOBUFS | libc::ENOMEM) => |drops: &mut crate::WriteDrops| &mut drops.no_buffer,
+        Some(libc::ENETDOWN) => |drops: &mut crate::WriteDrops| &mut drops.link_down,
+        _ => return Err(error),
+    };
+    stats.dropped(reason, 1);
+    Ok(Wrote::Taken)
 }
 
-/// Whether a failed write says that the device is gone for good.
-pub(crate) fn gone(code: i32) -> bool {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    if code == libc::EBADFD {
-        return true;
+pub(crate) fn write_failure(
+    index: usize,
+    error: io::Error,
+    stats: &mut WriterStats,
+) -> SubmitError {
+    if error.kind() == ErrorKind::WriteZero {
+        stats.dropped(|drops| &mut drops.short_write, 1);
+        return SubmitError::new(index + 1, error);
     }
-    matches!(
-        code,
-        libc::EBADF | libc::ENXIO | libc::ENODEV | libc::ENOTCONN | libc::EPIPE
-    )
+    SubmitError::new(index, error)
 }
 
 #[cfg(test)]
@@ -671,8 +663,12 @@ mod tests {
         let error = Gathered::default()
             .write(fd, &list, &mut stats)
             .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::WriteZero);
-        assert_eq!((stats.calls, stats.writes, stats.dropped), (1, 0, 0));
+        assert_eq!(error.error.kind(), ErrorKind::WriteZero);
+        assert_eq!(error.retired, 1);
+        assert_eq!(
+            (stats.calls, stats.writes, stats.drops.short_write),
+            (1, 0, 1)
+        );
     }
 
     #[test]

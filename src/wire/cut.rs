@@ -8,11 +8,11 @@
 use core::ops::{DerefMut, Range};
 
 use crate::wire::WireError;
-use crate::wire::checksum::Sum;
+use crate::wire::checksum::{Sum, copy};
 use crate::wire::packet::{
-    CWR, Checksum, FIN, Gso, GsoKind, Head, PSH, Packet, TCP, TCP_CHECKSUM, UDP, UDP_CHECKSUM,
-    adjust_partial, complete, invalid, ipv4_header_checksum, link_len, read_u16, transport_of,
-    write_u16,
+    CWR, Checksum, FIN, Gso, GsoKind, Head, PSH, Packet, Pieces, TCP, TCP_CHECKSUM, UDP,
+    UDP_CHECKSUM, adjust_partial, complete, invalid, ipv4_header_checksum, link_len, read_u16,
+    transport_of, write_u16,
 };
 use crate::wire::packet::{Parts, each_in, field_value, sum_in};
 
@@ -309,10 +309,11 @@ impl Frame<'_> {
             if length > capacity(out) {
                 return Err(invalid("the packet does not fit the output buffers"));
             }
-            if let Checksum::Partial { start, offset } = checksum {
-                complete(frame, usize::from(start), usize::from(offset));
-            }
-            scatter(frame, out);
+            let start = match checksum {
+                Checksum::Partial { start, .. } => usize::from(start),
+                _ => 0,
+            };
+            scatter_packet(&frame[..start], &frame[start..], checksum, out);
             return Ok((length, None));
         };
         let cut = Cut::new(frame, link, checksum, gso);
@@ -321,21 +322,17 @@ impl Frame<'_> {
         if length > capacity(out) {
             return Err(invalid("the packet does not fit the output buffers"));
         }
-        let mut template = [0u8; MAX_HEADER];
-        template[..cut.header_len].copy_from_slice(&frame[..cut.header_len]);
-        cut.patch(&mut frame[..cut.header_len], 0, first.len());
-        complete(
-            &mut frame[..length],
-            cut.transport,
-            cut.checksum_at - cut.transport,
-        );
-        scatter(&frame[..length], out);
+        let mut header = [0u8; MAX_HEADER];
+        let header = &mut header[..cut.header_len];
+        header.copy_from_slice(&frame[..cut.header_len]);
+        cut.patch(header, 0, first.len());
+        scatter_packet(header, &frame[first.clone()], cut.checksum(), out);
         if cut.count == 1 {
             return Ok((length, None));
         }
         let skip = first.end - cut.header_len;
+        frame.copy_within(..cut.header_len, skip);
         let header = &mut frame[skip..first.end];
-        header.copy_from_slice(&template[..cut.header_len]);
         if cut.count == 2 {
             cut.patch(header, 1, cut.len - first.end);
             return Ok((length, Some(Rest { skip, gso: None })));
@@ -351,16 +348,64 @@ impl Frame<'_> {
     }
 }
 
-/// Copies `data` into `out`, the buffers in order.
-fn scatter(data: &[u8], out: &mut [impl DerefMut<Target = [u8]>]) {
-    let mut rest = data;
-    for buffer in out {
-        if rest.is_empty() {
-            break;
+fn scatter_packet<B: DerefMut<Target = [u8]>>(
+    header: &[u8],
+    body: &[u8],
+    checksum: Checksum,
+    out: &mut [B],
+) {
+    let mut output = Scatter {
+        buffers: out,
+        offset: 0,
+    };
+    if let Checksum::Partial { start, offset } = checksum {
+        let start = usize::from(start);
+        let offset = usize::from(offset);
+        let mut sum = Sum::ZERO;
+        output.copy(&header[..start], None);
+        output.copy(&header[start..], Some(&mut sum));
+        output.copy(body, Some(&mut sum));
+        // The checksum field can straddle two output slices.
+        let mut field = Scatter {
+            buffers: out,
+            offset: 0,
+        };
+        let mut skip = start + offset;
+        while skip >= field.buffers[0].len() {
+            skip -= field.buffers[0].len();
+            field.buffers = &mut core::mem::take(&mut field.buffers)[1..];
         }
-        let take = rest.len().min(buffer.len());
-        buffer[..take].copy_from_slice(&rest[..take]);
-        rest = &rest[take..];
+        field.offset = skip;
+        field.copy(&field_value(sum, offset).to_be_bytes(), None);
+    } else {
+        output.copy(header, None);
+        output.copy(body, None);
+    }
+}
+
+struct Scatter<'a, B> {
+    buffers: &'a mut [B],
+    offset: usize,
+}
+
+impl<B: DerefMut<Target = [u8]>> Scatter<'_, B> {
+    fn copy(&mut self, mut source: &[u8], mut sum: Option<&mut Sum>) {
+        while !source.is_empty() {
+            let buffer = &mut self.buffers[0];
+            let length = source.len().min(buffer.len() - self.offset);
+            let destination = &mut buffer[self.offset..self.offset + length];
+            let (part, rest) = source.split_at(length);
+            match sum.as_deref_mut() {
+                Some(sum) => *sum = sum.combine(copy(destination, part)),
+                None => destination.copy_from_slice(part),
+            }
+            source = rest;
+            self.offset += length;
+            if self.offset == buffer.len() {
+                self.buffers = &mut core::mem::take(&mut self.buffers)[1..];
+                self.offset = 0;
+            }
+        }
     }
 }
 
@@ -500,40 +545,34 @@ impl<'a> Frame<'a> {
         }
     }
 
-    /// The packets the frame stands for: the frame itself, or the packets cut from a segment.
-    /// Cutting happens in the frame's buffer, so each packet has to be done with before the next
-    /// one is taken.
-    pub fn segments(&mut self) -> Segments<'_> {
-        Frame {
-            data: &mut *self.data,
-            link: self.link,
-            checksum: self.checksum,
-            gso: self.gso,
-        }
-        .into_segments()
+    /// Consumes the frame and cuts its packets in place. Later headers overwrite earlier
+    /// payload bytes. Use [`Frame::segment_views`] to visit the intact frame more than once.
+    pub fn segments(self) -> Segments<'a> {
+        self.into_segments()
     }
 
     /// [`Frame::segments`] for as long as the bytes were lent to the frame.
     pub fn into_segments(self) -> Segments<'a> {
-        let cut = self.gso.map(|gso| {
-            let cut = Cut::new(self.data, self.link, self.checksum, gso);
-            let mut template = [0u8; MAX_HEADER];
-            template[..cut.header_len].copy_from_slice(&self.data[..cut.header_len]);
-            (cut, template)
-        });
         Segments {
+            cursor: SegmentCursor::new(self.data, self.link, self.checksum, self.gso),
             data: self.data,
-            link: self.link,
-            checksum: self.checksum,
-            cut,
-            next: 0,
         }
+    }
+
+    /// Visits the packets as adjusted headers and borrowed payloads. Each visit starts at
+    /// the first packet and leaves the frame intact.
+    pub fn segment_views(&self) -> SegmentViews<'_> {
+        SegmentViews::new(self.data, self.link, self.checksum, self.gso)
     }
 }
 
 /// The packets of a [`Frame`], taken one after the other with [`Segments::next`].
 pub struct Segments<'a> {
     data: &'a mut [u8],
+    cursor: SegmentCursor,
+}
+
+pub(crate) struct SegmentCursor {
     link: usize,
     checksum: Checksum,
     cut: Option<(Cut, [u8; MAX_HEADER])>,
@@ -543,15 +582,39 @@ pub struct Segments<'a> {
 impl Segments<'_> {
     /// How many packets there are in all.
     pub fn count(&self) -> usize {
-        self.cut.as_ref().map_or(1, |(cut, _)| cut.count)
+        self.cursor.count()
     }
 
     /// The next packet, a frame that is no segment. It is valid until the next call: cutting the
     /// packet after it writes over its end.
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Option<Frame<'_>> {
-        let Segments {
-            data,
+        self.cursor.next(self.data)
+    }
+}
+
+impl SegmentCursor {
+    pub(crate) fn new(data: &[u8], link: usize, checksum: Checksum, gso: Option<Gso>) -> Self {
+        let cut = gso.map(|gso| {
+            let cut = Cut::new(data, link, checksum, gso);
+            let mut template = [0; MAX_HEADER];
+            template[..cut.header_len].copy_from_slice(&data[..cut.header_len]);
+            (cut, template)
+        });
+        Self {
+            link,
+            checksum,
+            cut,
+            next: 0,
+        }
+    }
+
+    pub(crate) fn count(&self) -> usize {
+        self.cut.as_ref().map_or(1, |(cut, _)| cut.count)
+    }
+
+    pub(crate) fn next<'a>(&mut self, data: &'a mut [u8]) -> Option<Frame<'a>> {
+        let SegmentCursor {
             link,
             checksum,
             cut,
@@ -587,6 +650,56 @@ impl Segments<'_> {
             checksum: cut.checksum(),
             gso: None,
         })
+    }
+}
+
+/// A lending iterator over the packets of an intact frame. Each item borrows the source
+/// payload and, for a segment, the iterator's header buffer.
+pub struct SegmentViews<'a> {
+    data: &'a [u8],
+    cut: Option<Cut>,
+    checksum: Checksum,
+    header: [u8; MAX_HEADER],
+    payload: &'a [u8],
+    next: usize,
+}
+
+impl<'a> SegmentViews<'a> {
+    pub(crate) fn new(data: &'a [u8], link: usize, checksum: Checksum, gso: Option<Gso>) -> Self {
+        Self {
+            data,
+            cut: gso.map(|gso| Cut::new(data, link, checksum, gso)),
+            checksum,
+            header: [0; MAX_HEADER],
+            payload: &[],
+            next: 0,
+        }
+    }
+
+    /// How many packets there are in all.
+    pub fn count(&self) -> usize {
+        self.cut.map_or(1, |cut| cut.count)
+    }
+
+    /// Returns the next packet as scatter/gather slices until the next call.
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> Option<Pieces<'_>> {
+        let index = self.next;
+        if index == self.count() {
+            return None;
+        }
+        self.next += 1;
+        let Some(cut) = self.cut else {
+            return Some(Pieces::new(self.data, &[]).with_checksum(self.checksum));
+        };
+        let header = &mut self.header[..cut.header_len];
+        header.copy_from_slice(&self.data[..cut.header_len]);
+        let payload = cut.payload(index);
+        cut.patch(header, index, payload.len());
+        self.payload = &self.data[payload];
+        Some(
+            Pieces::new(header, core::slice::from_ref(&self.payload)).with_checksum(cut.checksum()),
+        )
     }
 }
 
@@ -654,7 +767,7 @@ pub(crate) mod tests {
     }
 
     fn cut_in_place(mut whole: Vec<u8>, checksum: Checksum, gso: Gso) -> Vec<Vec<u8>> {
-        let mut frame = Frame::new(&mut whole, checksum, Some(gso)).unwrap();
+        let frame = Frame::new(&mut whole, checksum, Some(gso)).unwrap();
         let mut segments = frame.segments();
         let mut out = Vec::new();
         while let Some(mut packet) = segments.next() {
@@ -707,7 +820,7 @@ pub(crate) mod tests {
             out.push(packet);
             left = next;
             if rest_by_segments && let Some(rest) = left {
-                let mut frame = Frame::trusted(&mut whole[at + rest.skip..], 0, checksum, rest.gso);
+                let frame = Frame::trusted(&mut whole[at + rest.skip..], 0, checksum, rest.gso);
                 let mut segments = frame.segments();
                 while let Some(mut packet) = segments.next() {
                     packet.complete_checksum();
@@ -803,10 +916,49 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn segment_views_can_be_repeated_without_touching_the_source() {
+        for flow in [
+            Flow::tcp(false),
+            Flow::tcp(true),
+            Flow::udp(false),
+            Flow::udp(true),
+        ] {
+            let (mut bytes, checksum, gso, expected) = segment(&flow, 27, &payload(7, 100));
+            let original = bytes.clone();
+            let frame = Frame::new(&mut bytes, checksum, Some(gso)).unwrap();
+            for _ in 0..2 {
+                let mut views = frame.segment_views();
+                assert_eq!(views.count(), expected.len());
+                for want in &expected {
+                    let view = views.next().unwrap();
+                    let mut packet = [view.head, view.body[0]].concat();
+                    Frame::new(&mut packet, view.checksum, None)
+                        .unwrap()
+                        .complete_checksum();
+                    assert_eq!(&packet, want);
+                }
+                assert!(views.next().is_none());
+                assert_eq!(frame.data(), original);
+            }
+        }
+    }
+
+    #[test]
+    fn copying_completes_a_checksum_split_across_output_slices() {
+        let (mut bytes, checksum, gso, expected) = segment(&Flow::udp(false), 15, &payload(7, 43));
+        let (mut a, mut b, mut c) = ([0; 27], [0; 4], [0; 12]);
+        let mut out = [&mut a[..], &mut [], &mut b[..], &mut c[..]];
+        let (len, rest) = take_first(&mut bytes, 0, checksum, Some(gso), &mut out).unwrap();
+        assert_eq!(len, expected[0].len());
+        assert!(rest.is_some());
+        assert_eq!([&a[..], &b[..], &c[..]].concat(), expected[0]);
+    }
+
+    #[test]
     fn partial_checksums_of_the_cut_packets_complete_to_the_right_values() {
         let (whole, checksum, gso, expected) = segment(&Flow::tcp(false), 1000, &payload(3, 2500));
         let mut whole = whole;
-        let mut frame = Frame::new(&mut whole, checksum, Some(gso)).unwrap();
+        let frame = Frame::new(&mut whole, checksum, Some(gso)).unwrap();
         let mut segments = frame.segments();
         assert_eq!(segments.count(), 3);
         let mut index = 0;
@@ -919,7 +1071,7 @@ pub(crate) mod tests {
     fn a_frame_without_gso_is_its_own_packet() {
         let mut p = Flow::udp(true).packet(0, &payload(1, 100));
         let original = p.clone();
-        let mut frame = Frame::new(&mut p, Checksum::Valid, None).unwrap();
+        let frame = Frame::new(&mut p, Checksum::Valid, None).unwrap();
         let mut segments = frame.segments();
         assert_eq!(segments.next().unwrap().data(), &original[..]);
         assert!(segments.next().is_none());
@@ -969,7 +1121,7 @@ pub(crate) mod tests {
                     header_len: 0,
                     ..gso
                 };
-                let mut frame = Frame::new_ethernet(&mut frame_bytes, checksum, Some(gso)).unwrap();
+                let frame = Frame::new_ethernet(&mut frame_bytes, checksum, Some(gso)).unwrap();
                 let header_len = Transport::read(&whole, 0).unwrap().header_len;
                 assert_eq!(
                     usize::from(frame.gso().unwrap().header_len),
@@ -1034,7 +1186,7 @@ pub(crate) mod tests {
                 joined.extend_from_slice(&packet[info.header_len..]);
             }
             prop_assert_eq!(joined, data);
-            let mut frame = Frame::new(&mut whole, checksum, Some(gso)).unwrap();
+            let frame = Frame::new(&mut whole, checksum, Some(gso)).unwrap();
             prop_assert_eq!(frame.segments().count(), len.div_ceil(size));
         }
     }

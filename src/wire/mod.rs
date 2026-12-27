@@ -11,7 +11,12 @@ mod plan;
 mod tunhdr;
 mod vnet;
 
-pub use cut::{Frame, Rest, Segments, take_first};
+#[cfg(any(
+    feature = "std",
+    all(feature = "alloc", any(target_os = "linux", target_os = "android"))
+))]
+pub(crate) use cut::SegmentCursor;
+pub use cut::{Frame, Rest, SegmentViews, Segments, take_first};
 pub use framing::{Decoded, Family, Framing, MAX_PREFIX, Prefix, VIRTIO_HEADER};
 pub use packet::{Checksum, Gso, GsoKind, Packet, Parts, Pieces};
 pub use plan::{

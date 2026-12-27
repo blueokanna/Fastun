@@ -128,7 +128,7 @@ pub struct Options {
     pub persist: Option<bool>,
     /// Whether an interface of the name that already exists is taken over.
     pub reuse: bool,
-    /// Whether reads and writes go through io_uring.
+    /// Whether batched reads can use io_uring.
     #[cfg(target_os = "linux")]
     pub uring: Uring,
     /// Whether a full queue pauses the kernel's sending.
@@ -157,16 +157,16 @@ pub struct Options {
     pub windows: sys::WindowsOptions,
 }
 
-/// Selection of the registered-buffer Linux I/O backend.
+/// Selection of the registered-buffer Linux receive backend.
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Uring {
-    /// Use io_uring batching when supported by the kernel, sandbox and memory-lock quota.
-    #[default]
+    /// Use io_uring receive batching when supported by the kernel and process limits.
     Auto,
     /// Plain system calls only.
+    #[default]
     Off,
-    /// Require fixed I/O support during device creation and buffer registration at queue split.
+    /// Require fixed read support and buffer registration for readers with at least three slots.
     /// A ring failure disables that endpoint. Small batches can use direct syscalls while the
     /// endpoint is operational.
     Required,
@@ -190,7 +190,7 @@ impl<L: Layer> Default for Builder<L> {
                 persist: None,
                 reuse: true,
                 #[cfg(target_os = "linux")]
-                uring: Uring::Auto,
+                uring: Uring::Off,
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 backpressure: true,
                 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -355,7 +355,7 @@ impl<L: Layer> Builder<L> {
         self
     }
 
-    /// Whether reads and writes go through io_uring.
+    /// Selects the receive backend. Writes use the original packet slices.
     #[cfg(target_os = "linux")]
     pub fn uring(mut self, uring: Uring) -> Builder<L> {
         self.options.uring = uring;
@@ -753,16 +753,24 @@ where
     L::Tunnel: sys::Adopt,
 {
     /// Adopts a descriptor of the requested interface type and returns its queue.
-    /// On Linux, `IFF_VNET_HDR` enables offload negotiation. Interface-index operations require
-    /// a verified network namespace that matches the calling thread. OpenBSD retains existing
-    /// `tun_hdr` offloads. The queue strips the device's address-family prefix on receive.
-    /// On Android, configure the VPN through `VpnService.Builder` before adopting its descriptor.
+    /// Linux and Android assume `tun_pi` is disabled when the mode cannot be determined.
+    /// Offloads are negotiated when `IFF_VNET_HDR` is set and `tun_pi` is disabled. Interface
+    /// configuration requires a verified network namespace. OpenBSD retains existing `tun_hdr`
+    /// offloads. The queue strips address-family prefixes on receive. Android applications
+    /// configure their VPN through `VpnService.Builder`.
     pub fn from_fd(fd: OwnedFd) -> io::Result<(Device<L>, Queue<L>)> {
+        Self::adopt_descriptor(fd, <L::Tunnel as sys::Adopt>::adopt)
+    }
+
+    fn adopt_descriptor(
+        fd: OwnedFd,
+        adopt: impl FnOnce(OwnedFd, bool) -> io::Result<L::Tunnel>,
+    ) -> io::Result<(Device<L>, Queue<L>)> {
         #[cfg(feature = "std")]
         use std::os::fd::AsRawFd;
 
         sys::set_cloexec(fd.as_raw_fd())?;
-        let tunnel = Arc::new(<L::Tunnel as sys::Adopt>::adopt(fd, L::ETHERNET)?);
+        let tunnel = Arc::new(adopt(fd, L::ETHERNET)?);
         let queue = Queue {
             tunnel: tunnel.clone(),
             index: 0,
@@ -822,7 +830,7 @@ where
     }
 }
 
-#[cfg(target_vendor = "apple")]
+#[cfg(target_os = "macos")]
 impl Device<Ip> {
     /// Wraps the utun interface that Network Extension opened for the packet tunnel provider
     /// this process runs, without going through `NEPacketTunnelFlow`. The provider keeps its own
@@ -883,6 +891,15 @@ impl Device<Ip> {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 impl<L: Layer<Tunnel = sys::linux::Tunnel>> Device<L> {
+    /// Adopts a descriptor with a known `tun_pi` mode, including descriptors from another
+    /// network namespace. With `on` set, I/O carries the entire kernel record with its headers.
+    /// Returns `InvalidInput` if the kernel reports a layout that differs from `on`.
+    pub fn from_fd_with_packet_information(fd: OwnedFd, on: bool) -> io::Result<(Self, Queue<L>)> {
+        Self::adopt_descriptor(fd, |fd, ethernet| {
+            sys::linux::Tunnel::adopt_with_packet_information(fd, ethernet, Some(on))
+        })
+    }
+
     /// The length of the interface's transmit queue, in packets.
     pub fn tx_queue_len(&self) -> io::Result<u32> {
         self.tunnel.interface().tx_queue_len()

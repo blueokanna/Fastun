@@ -1,5 +1,9 @@
 # Benchmark data / 基准数据
 
+Fastun 0.2.0 has a separate end-to-end comparison with `tun` and `tun-rs`. [Linux TUN round trips](https://github.com/blueokanna/fastun/tree/v0.2.0/assets/benchmarks/compare)
+
+Fastun 0.2.0 与 `tun`、`tun-rs` 的端到端对照测试见链接。 [Linux TUN 往返测试](https://github.com/blueokanna/fastun/tree/v0.2.0/assets/benchmarks/compare)
+
 Both figures show historical Fastun baseline and optimized builds. Each reported value is a median from 24 samples per case and build. The percent change is `(optimized − baseline) / baseline × 100`, with negative values indicating less elapsed time.
 
 两图比较 Fastun 的历史基线与优化版。每个用例对每种构建采集 24 个样本，图中展示中位数。变化率按 `(优化版 − 基线) / 基线 × 100` 计算，负值表示耗时下降。

@@ -94,9 +94,9 @@ fn take<'a>(data: &mut &'a [u8], len: usize, header: usize) -> Result<&'a [u8]> 
     Ok(payload)
 }
 
-pub(super) fn attributes(
-    mut data: &[u8],
-    mut visit: impl FnMut(u16, &[u8]) -> Result<()>,
+pub(super) fn attributes<'a>(
+    mut data: &'a [u8],
+    mut visit: impl FnMut(u16, &'a [u8]) -> Result<()>,
 ) -> Result<()> {
     while !data.is_empty() {
         let [a, b, c, d, ..] = *data else {

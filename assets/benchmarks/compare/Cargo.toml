@@ -1,0 +1,11 @@
+[package]
+name = "fastun-tun-comparison"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+fastun = { path = "../../..", features = ["uring"] }
+libc = "0.2"
+tun = { version = "=0.8.17", default-features = false }
+tun-rs = "=2.8.21"

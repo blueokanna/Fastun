@@ -378,10 +378,25 @@ async fn udp_round_trip<L: fastun::Layer>(
         } else {
             reply
         };
+        let before = writer.stats().writes;
         writer
-            .send(&[Packet::new(&reply).with_checksum(Checksum::Valid)])
-            .await
+            .try_send(&[Packet::new(&reply).with_checksum(Checksum::Valid)])
             .unwrap();
+        if link > 0 {
+            assert_eq!(
+                writer.pending(),
+                fastun::PendingWrites {
+                    writes: 1,
+                    wire_bytes: reply.len(),
+                }
+            );
+        }
+        tokio::time::timeout(Duration::from_secs(5), writer.writable())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(writer.pending(), fastun::PendingWrites::default());
+        assert_eq!(writer.stats().writes, before + 1);
         let mut buffer = [0u8; 64];
         let (size, from) =
             tokio::time::timeout(Duration::from_secs(5), socket.recv_from(&mut buffer))

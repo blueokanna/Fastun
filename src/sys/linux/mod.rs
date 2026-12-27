@@ -21,7 +21,7 @@ use crate::wire::{Framing, MAX_PREFIX, Prefix, Takes, VIRTIO_HEADER};
 pub use interface::Interface;
 use interface::NetworkNamespace;
 
-use super::unix::transport::{Facts, Sink, Source};
+use super::unix::transport::{Facts, Gathered, Sink, Source};
 use super::unix::{Queue, copy_name, read_name, set_nonblocking};
 use crate::device::{Offload, Options};
 
@@ -70,7 +70,7 @@ impl Facts for Tunnel {
 
 impl super::Tunnel for Tunnel {
     type Source = Source<Tunnel, uring::Reads>;
-    type Sink = Sink<Tunnel, uring::Writes>;
+    type Sink = Sink<Tunnel, Gathered>;
 
     fn create(options: &Options) -> Result<Tunnel> {
         let namespace = NetworkNamespace::current()?;
@@ -120,8 +120,11 @@ impl super::Tunnel for Tunnel {
     }
 
     fn sink(self: &Arc<Tunnel>, queue: usize) -> Result<Self::Sink> {
-        let writes = uring::Writes::new(self.uring)?;
-        Ok(Sink::new(self.clone(), &self.queue(queue)?, writes))
+        Ok(Sink::new(
+            self.clone(),
+            &self.queue(queue)?,
+            Gathered::default(),
+        ))
     }
 
     fn interface(&self) -> &Interface {
@@ -176,6 +179,16 @@ impl super::Descriptors for Tunnel {
 
 impl super::Adopt for Tunnel {
     fn adopt(fd: OwnedFd, ethernet: bool) -> Result<Tunnel> {
+        Self::adopt_with_packet_information(fd, ethernet, None)
+    }
+}
+
+impl Tunnel {
+    pub(crate) fn adopt_with_packet_information(
+        fd: OwnedFd,
+        ethernet: bool,
+        expected: Option<bool>,
+    ) -> Result<Tunnel> {
         let (name, flags) = match get_iff(fd.as_raw_fd()) {
             Ok(found) => found,
             Err(error) if refused_to_application(&error) => {
@@ -195,12 +208,33 @@ impl super::Adopt for Tunnel {
                 format!("the descriptor is of a {is} interface, not of a {wanted} interface"),
             ));
         }
-        let (vnet_len, offload) = if flags & libc::IFF_VNET_HDR != 0 {
+        let interface = Interface::adopted(fd.as_fd(), &name)?;
+        // TUNGETIFF reports IFF_NOFILTER in the same bit as IFF_NO_PI.
+        let reported = if flags & libc::IFF_NO_PI == 0 {
+            Some(true)
+        } else {
+            interface.packet_information()?
+        };
+        if let (Some(expected), Some(reported)) = (expected, reported)
+            && expected != reported
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "the descriptor's packet information does not match the requested layout",
+            ));
+        }
+        let packet_information = reported.or(expected).unwrap_or(false);
+        let flags = if packet_information {
+            flags & !libc::IFF_NO_PI
+        } else {
+            flags | libc::IFF_NO_PI
+        };
+        // Packet-information mode passes the complete kernel record, including any virtio header.
+        let (vnet_len, offload) = if !packet_information && flags & libc::IFF_VNET_HDR != 0 {
             (vnet_size(fd.as_raw_fd())?, negotiate(fd.as_raw_fd())?)
         } else {
             (0, Offload::default())
         };
-        let interface = Interface::adopted(fd.as_fd(), &name)?;
         set_nonblocking(fd.as_raw_fd())?;
         Ok(Tunnel {
             interface,
@@ -209,14 +243,12 @@ impl super::Adopt for Tunnel {
             queues: Mutex::new(vec![Arc::new(Queue::new(fd))]),
             vnet_len,
             offload,
-            packet_information: flags & libc::IFF_NO_PI == 0,
+            packet_information,
             udp_max_segments: udp_max_segments(),
             uring: uring::adopted(),
         })
     }
-}
 
-impl Tunnel {
     pub fn set_owner(&self, uid: u32) -> Result<()> {
         self.tun_ioctl(libc::TUNSETOWNER, libc::c_ulong::from(uid))
     }

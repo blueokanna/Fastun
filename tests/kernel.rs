@@ -104,7 +104,7 @@ fn partial(mut packet: Vec<u8>, tcp: bool) -> (Vec<u8>, Checksum) {
 
 /// Cuts a segment here, with complete checksums, as it would leave after one hop.
 fn ours(mut segment: Vec<u8>, checksum: Checksum, gso: Gso) -> Vec<Vec<u8>> {
-    let mut frame = Frame::new(&mut segment, checksum, Some(gso)).unwrap();
+    let frame = Frame::new(&mut segment, checksum, Some(gso)).unwrap();
     let mut segments = frame.segments();
     let mut out = Vec::new();
     while let Some(mut packet) = segments.next() {
@@ -196,6 +196,37 @@ async fn segments_come_out_cut(offload: bool, first_port: u16) {
         }
     }
     assert_eq!(writer.stats().dropped, 0);
+}
+
+#[cfg(feature = "futures")]
+#[tokio::test]
+#[ignore = "creates interfaces and forwards between them: run with forwarding enabled and --ignored"]
+async fn packet_sink_keeps_segmentation_and_checksum_metadata() {
+    use futures_util::SinkExt;
+
+    let (_ingress, writer, _egress, mut reader) = devices(false);
+    let spec = Build {
+        src: ip("10.78.0.5"),
+        dst: ip("10.79.0.5"),
+        src_port: 4000,
+        dst_port: 27_001,
+        ttl: 64,
+        id: 0x4455,
+    };
+    let (whole, checksum) = partial(spec.udp(&payload(3, 4500)), false);
+    let gso = Gso {
+        kind: GsoKind::Udp,
+        segment_size: 1000,
+        header_len: 0,
+    };
+    let expected = ours(whole.clone(), checksum, gso);
+    let mut sink = writer.into_sink();
+    sink.feed(Packet::new(&whole).with_checksum(checksum).with_gso(gso))
+        .await
+        .unwrap();
+    sink.flush().await.unwrap();
+    assert_eq!(read(&mut reader, 27_001, expected.len()).await, expected);
+    assert_eq!(sink.get_ref().stats().dropped, 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]

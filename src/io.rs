@@ -12,8 +12,8 @@ use core::task::{Context, Poll, ready};
 use core::time::Duration;
 
 use crate::wire::{
-    BatchLimits, Checksum, Decoded, Frame, Gso, Packet, Parts, Pieces, Plan, Segments, Takes,
-    Writes,
+    BatchLimits, Checksum, Decoded, Frame, Gso, Packet, Parts, Pieces, Plan, SegmentCursor,
+    SegmentViews, Segments, Takes, Writes,
 };
 
 use crate::block::Block;
@@ -170,14 +170,41 @@ pub trait Sink: Wait + Send {
 
     /// Hands the device the writes of `list`, in order and without waiting, until it takes no
     /// more. Returns how many it took. A write the device refuses on its own counts as taken,
-    /// and as dropped. A system error can occur after some writes were consumed.
-    fn write(&mut self, list: &impl Writes, stats: &mut WriterStats) -> io::Result<usize>;
+    /// and as dropped. An error includes the prefix that must never be submitted again.
+    fn write(&mut self, list: &impl Writes, stats: &mut WriterStats) -> Submission;
+
+    /// Writes submitted to the device whose completions have yet to be collected.
+    /// When these are the only outstanding writes, [`Wait`] must wake for a completion.
+    fn pending(&self) -> PendingWrites {
+        PendingWrites::default()
+    }
+
+    /// Collects available driver completions without waiting.
+    fn reap(&mut self, _stats: &mut WriterStats) -> io::Result<()> {
+        Ok(())
+    }
 
     /// One more writing end of the same queue, which writes and waits on its own: both ends
     /// may be used by different threads at the same time.
     fn try_clone(&self) -> io::Result<Self>
     where
         Self: Sized;
+}
+
+/// A submission result with an irrevocable prefix on either path.
+pub type Submission = Result<usize, SubmitError>;
+
+/// A write failure and the number of writes already retired from the input.
+#[derive(Debug)]
+pub struct SubmitError {
+    pub(crate) retired: usize,
+    pub(crate) error: io::Error,
+}
+
+impl SubmitError {
+    pub(crate) fn new(retired: usize, error: io::Error) -> Self {
+        Self { retired, error }
+    }
 }
 
 /// Keeps a reader whose queue never runs empty from holding its thread for good: tasks woken
@@ -331,6 +358,7 @@ impl<L: Layer> Queue<L> {
             backlog: Backlog::default(),
             blocking: Blocking::default(),
             stats: WriterStats::default(),
+            observer: None,
         };
         Ok((reader, writer))
     }
@@ -347,9 +375,8 @@ impl<L: Layer> fmt::Debug for Queue<L> {
 /// Reads one queue of a device: a batch of frames at a time, or one packet at a time.
 ///
 /// `try_` methods never wait. `blocking_` methods block the thread without a runtime.
-/// With `std`, `async` and `poll_` methods run on Tokio inside a
-/// Tokio runtime and on async-io elsewhere, depending on the features enabled. Waiting can be
-/// cancelled at any point without losing a frame.
+/// On Unix, asynchronous waits use the current Tokio runtime or async-io when enabled.
+/// Waiting can be cancelled without discarding buffered frames.
 ///
 /// On Unix a Tokio runtime needs its I/O driver, which `enable_io` and `enable_all` of its
 /// builder turn on. Inside a runtime without it, Tokio panics when a reader or a writer first
@@ -371,19 +398,20 @@ pub struct Reader<L: Layer = Ip> {
 /// Writes to one queue of a device: a batch of packets at a time, each in one stretch or in
 /// pieces.
 ///
-/// Writing has the same waiting options as reading. The writer hands the packets
-/// it is given to the device; what the device cannot take yet is copied and written before
-/// anything that comes later, so a call that returns has taken every packet, and cancelling a
-/// wait never loses or repeats one.
+/// A writer retains the known unwritten suffix of an admitted batch. After an error or
+/// cancellation, drain that suffix before submitting another batch. Flush the writer before
+/// dropping it, and use [`Writer::observe_drop`] to inspect any outstanding writes afterward.
 ///
 /// A queue takes packets from several threads at once: [`Writer::try_clone`] gives each of
 /// them a writer of its own.
+#[must_use = "submit and flush queued writes before dropping the writer"]
 pub struct Writer<L: Layer = Ip> {
     sink: <L::Tunnel as Tunnel>::Sink,
     plan: Plan,
     backlog: Backlog,
     blocking: Blocking,
     stats: WriterStats,
+    observer: Option<WriterObserver>,
 }
 
 /// The frames of one read. They live in the reader's memory, or on Windows in the driver's,
@@ -447,15 +475,64 @@ pub struct ReaderStats {
 /// What a writer has done so far.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WriterStats {
-    /// Packets handed in and taken: a call that refuses its packets counts none of them.
+    /// Input packets admitted before device submission, including batches with a write error.
     pub packets: u64,
     /// Writes the device took: a segment joined from many packets counts once.
     pub writes: u64,
     /// System calls made to write.
     pub calls: u64,
-    /// Writes the system refused, such as packets it found malformed or writes to an interface
-    /// that is down. Their packets are lost, as on a real link.
+    /// Total writes retired without a successful completion.
     pub dropped: u64,
+    /// Why those writes were retired.
+    pub drops: WriteDrops,
+}
+
+/// Counts of writes retired without a successful completion.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WriteDrops {
+    /// The frame or its length was rejected.
+    pub invalid: u64,
+    /// The link was down.
+    pub link_down: u64,
+    /// The system had insufficient buffer space.
+    pub no_buffer: u64,
+    /// The write completed with fewer bytes than the frame contained.
+    pub short_write: u64,
+    /// A submitted write completed with a driver error.
+    pub driver: u64,
+    /// The caller explicitly discarded buffered writes.
+    pub discarded: u64,
+    /// Writes retired after an indeterminate batch result.
+    pub indeterminate: u64,
+}
+
+/// Outstanding writes when a writer was dropped.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WriterDropReport {
+    /// Buffered writes that had yet to be submitted and were discarded.
+    pub buffered: PendingWrites,
+    /// Driver submissions whose outcome the writer had yet to collect.
+    pub submitted: PendingWrites,
+    /// The writer's last statistics.
+    pub stats: WriterStats,
+}
+
+/// A handle that can inspect a writer's disposition after its owner drops it.
+#[derive(Clone)]
+pub struct WriterObserver(Arc<io::Mutex<Option<WriterDropReport>>>);
+
+impl WriterObserver {
+    /// Returns the report once the writer has been dropped.
+    pub fn report(&self) -> Option<WriterDropReport> {
+        *io::lock(&self.0)
+    }
+}
+
+impl WriterStats {
+    pub(crate) fn dropped(&mut self, reason: fn(&mut WriteDrops) -> &mut u64, count: usize) {
+        self.dropped += count as u64;
+        *reason(&mut self.drops) += count as u64;
+    }
 }
 
 impl<L: Layer> Reader<L> {
@@ -502,6 +579,17 @@ impl<L: Layer> Reader<L> {
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>> {
         self.poll_recv_vectored(cx, &mut [IoSliceMut::new(buf)])
+    }
+
+    #[cfg(feature = "futures")]
+    pub(crate) fn poll_packet_len(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
+        ready!(self.poll_fill(cx))?;
+        let loan = &self.lent[self.next];
+        let length = loan.gso.map_or(loan.len, |gso| {
+            loan.len
+                .min(usize::from(gso.header_len) + usize::from(gso.segment_size))
+        });
+        Poll::Ready(Ok(length))
     }
 
     /// Receives one packet with a complete checksum without waiting.
@@ -699,8 +787,8 @@ impl<L: Layer> Reader<L> {
 
 impl<L: Layer> Writer<L> {
     /// Writes every packet, in order within each flow, and returns once the device has taken
-    /// them all. Packets the system refuses one by one are counted in
-    /// [`WriterStats::dropped`]. A system error can occur after part of the batch was consumed.
+    /// them all. See [`WriterStats::drops`] for device refusals. A system error can occur after
+    /// partial submission. The confirmed unwritten suffix of an admitted batch stays buffered.
     #[cfg(feature = "std")]
     pub async fn send(&mut self, packets: &[Packet<'_>]) -> io::Result<()> {
         poll_fn(|cx| self.poll_flush(cx)).await?;
@@ -708,27 +796,27 @@ impl<L: Layer> Writer<L> {
         poll_fn(|cx| self.poll_flush(cx)).await
     }
 
-    /// Takes the packets: what the device takes at once is written, the rest is copied and
-    /// written first by later calls. Pending only while packets of an earlier call wait.
+    /// Submits a batch and retains its unwritten suffix. Waits only for earlier buffered
+    /// writes to be submitted.
     #[cfg(feature = "std")]
     pub fn poll_send(
         &mut self,
         cx: &mut Context<'_>,
         packets: &[Packet<'_>],
     ) -> Poll<io::Result<()>> {
-        ready!(self.poll_flush(cx))?;
+        ready!(self.poll_backlog(cx))?;
         Poll::Ready(self.put(packets))
     }
 
     /// Submits a batch without waiting and retains its unwritten suffix. Returns
-    /// [`io::ErrorKind::WouldBlock`] before accepting it if an earlier batch still waits.
+    /// [`io::ErrorKind::WouldBlock`] before accepting it if earlier writes are still buffered.
     pub fn try_send(&mut self, packets: &[Packet<'_>]) -> io::Result<()> {
-        self.try_flush()?;
+        self.try_backlog()?;
         self.put(packets)
     }
 
-    /// Writes the batch and waits for pending writes. Check [`WriterStats::dropped`]
-    /// for packets refused by the device. Errors may follow partial delivery.
+    /// Writes the batch and waits for pending writes. See [`WriterStats::drops`] for device
+    /// refusals. Errors may follow partial submission, with the unwritten suffix retained.
     pub fn blocking_send(&mut self, packets: &[Packet<'_>]) -> io::Result<()> {
         let deadline = self.blocking.start()?;
         self.blocking_flush(deadline)?;
@@ -760,13 +848,13 @@ impl<L: Layer> Writer<L> {
         cx: &mut Context<'_>,
         packets: &[Pieces<'_, B>],
     ) -> Poll<io::Result<()>> {
-        ready!(self.poll_flush(cx))?;
+        ready!(self.poll_backlog(cx))?;
         Poll::Ready(self.put(packets))
     }
 
     /// [`Writer::try_send`] for packets split across slices.
     pub fn try_send_pieces<B: AsRef<[u8]>>(&mut self, packets: &[Pieces<'_, B>]) -> io::Result<()> {
-        self.try_flush()?;
+        self.try_backlog()?;
         self.put(packets)
     }
 
@@ -799,13 +887,13 @@ impl<L: Layer> Writer<L> {
         cx: &mut Context<'_>,
         bufs: &[IoSlice<'_>],
     ) -> Poll<io::Result<()>> {
-        ready!(self.poll_flush(cx))?;
+        ready!(self.poll_backlog(cx))?;
         Poll::Ready(self.put_vectored(bufs))
     }
 
     /// Submits the slices as one packet without waiting or modifying its checksums.
     pub fn try_send_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<()> {
-        self.try_flush()?;
+        self.try_backlog()?;
         self.put_vectored(bufs)
     }
 
@@ -817,8 +905,7 @@ impl<L: Layer> Writer<L> {
         self.blocking_flush(deadline)
     }
 
-    /// Waits until the device has taken every packet handed in so far, so that the next send
-    /// is taken without waiting.
+    /// Drains buffered writes and waits for driver completions where the backend exposes them.
     #[cfg(feature = "std")]
     pub async fn writable(&mut self) -> io::Result<()> {
         poll_fn(|cx| self.poll_flush(cx)).await
@@ -830,7 +917,7 @@ impl<L: Layer> Writer<L> {
         self.poll_flush(cx)
     }
 
-    /// Blocks until the writer has drained its pending batch.
+    /// Blocks until buffered writes and pending driver completions have been drained.
     pub fn blocking_writable(&mut self) -> io::Result<()> {
         self.blocking_flush(self.blocking.start()?)
     }
@@ -857,8 +944,16 @@ impl<L: Layer> Writer<L> {
     }
 
     #[cfg(feature = "futures")]
-    pub(crate) fn takes(&self) -> Takes {
-        self.sink.takes()
+    pub(crate) fn packet_cost(&mut self, packet: Packet<'_>) -> io::Result<(usize, usize)> {
+        let takes = self.sink.takes();
+        if packet.gso.is_none() && !matches!(packet.checksum, Checksum::Partial { .. }) {
+            let buffers = [packet.data];
+            let write = takes.vectored(self.plan.limits(), &buffers)?;
+            return Ok((write.count(), write.wire_bytes()));
+        }
+        let packets = [packet];
+        let writes = self.plan.prepare(&takes, &packets)?;
+        Ok((writes.count(), writes.wire_bytes()))
     }
 
     /// Sets the limits for future batches. Previously accepted writes retain their order.
@@ -871,9 +966,32 @@ impl<L: Layer> Writer<L> {
         }
     }
 
-    /// Counts the encoded writes currently waiting on this writer.
+    /// Counts buffered writes and driver submissions whose completions have yet to be collected.
     pub fn pending(&self) -> PendingWrites {
-        self.backlog.pending()
+        let buffered = self.backlog.pending();
+        let submitted = self.sink.pending();
+        PendingWrites {
+            writes: buffered.writes.saturating_add(submitted.writes),
+            wire_bytes: buffered.wire_bytes.saturating_add(submitted.wire_bytes),
+        }
+    }
+
+    /// Discards writes still buffered by this writer and returns their count and size.
+    /// Driver submissions remain pending until their completions have been collected.
+    pub fn discard_buffered(&mut self) -> PendingWrites {
+        let buffered = self.backlog.pending();
+        self.backlog.clear();
+        self.stats
+            .dropped(|drops| &mut drops.discarded, buffered.writes);
+        buffered
+    }
+
+    /// Enables a final report for this writer. Drain it with [`Writer::blocking_writable`]
+    /// or `writable` before dropping it.
+    pub fn observe_drop(&mut self) -> WriterObserver {
+        self.observer
+            .get_or_insert_with(|| WriterObserver(Arc::new(io::Mutex::new(None))))
+            .clone()
     }
 
     /// One more writer of the same queue, for another task or thread to write at the same
@@ -894,6 +1012,7 @@ impl<L: Layer> Writer<L> {
             backlog: Backlog::default(),
             blocking: self.blocking.clone(),
             stats: WriterStats::default(),
+            observer: None,
         })
     }
 
@@ -916,14 +1035,22 @@ impl<L: Layer> Writer<L> {
 
     #[cfg(feature = "std")]
     fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while !self.backlog.is_empty() {
+        ready!(self.poll_backlog(cx))?;
+        while !self.reap()? {
             ready!(self.sink.poll_ready(cx))?;
-            self.backlog.drain(&mut self.sink, &mut self.stats)?;
         }
         Poll::Ready(Ok(()))
     }
 
-    fn try_flush(&mut self) -> io::Result<()> {
+    #[cfg(feature = "std")]
+    fn poll_backlog(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while !self.backlog.is_empty() && !self.backlog.drain(&mut self.sink, &mut self.stats)? {
+            ready!(self.sink.poll_ready(cx))?;
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn try_backlog(&mut self) -> io::Result<()> {
         if self.backlog.is_empty() || self.backlog.drain(&mut self.sink, &mut self.stats)? {
             Ok(())
         } else {
@@ -935,7 +1062,29 @@ impl<L: Layer> Writer<L> {
         while !self.backlog.is_empty() && !self.backlog.drain(&mut self.sink, &mut self.stats)? {
             self.sink.wait(self.blocking.signal(), deadline)?;
         }
+        while !self.reap()? {
+            self.sink.wait(self.blocking.signal(), deadline)?;
+        }
         Ok(())
+    }
+
+    fn reap(&mut self) -> io::Result<bool> {
+        if self.sink.pending().writes != 0 {
+            self.sink.reap(&mut self.stats)?;
+        }
+        Ok(self.sink.pending().writes == 0)
+    }
+}
+
+impl<L: Layer> Drop for Writer<L> {
+    fn drop(&mut self) {
+        if let Some(observer) = &self.observer {
+            *io::lock(&observer.0) = Some(WriterDropReport {
+                buffered: self.backlog.pending(),
+                submitted: self.sink.pending(),
+                stats: self.stats,
+            });
+        }
     }
 }
 
@@ -978,15 +1127,13 @@ impl<'a> LentFrame<'a> {
         self.loan.checksum = self.frame.checksum();
     }
 
-    /// Splits the frame in place. Later segments overwrite bytes of earlier segments.
-    pub fn segments(&mut self) -> Segments<'_> {
-        self.frame.segments()
+    /// Removes the frame from its batch and cuts it in place without copying its payload.
+    pub fn segments(self) -> Segments<'a> {
+        self.loan.taken = true;
+        self.frame.into_segments()
     }
 
-    /// How many bytes the block has that the frame lies in alone: a frame that is taken out of
-    /// its batch keeps that block, so [`LentFrame::into_owned`] copies nothing and the frame
-    /// holds this much memory, whatever its own length. `None` for a frame that is copied when
-    /// it is taken out, and then holds as much as it is long.
+    /// The size of the receive block lent exclusively to this frame, if it has one.
     pub fn block_len(&self) -> Option<usize> {
         // SAFETY: the source holds the block for as long as the frame is lent.
         self.loan.block.map(|block| unsafe { block.as_ref() }.len())
@@ -1001,14 +1148,18 @@ impl<'a> LentFrame<'a> {
 
     /// Detaches the frame from its receive batch.
     ///
-    /// A frame with a [`Self::block_len`] retains that block. A frame backed by a reusable buffer,
-    /// including a registered io_uring buffer, is copied.
+    /// Small frames are copied out of large receive blocks so those blocks can be reused.
+    /// Larger frames detach their block when possible. Shared and registered buffers are copied.
     pub fn into_owned(self) -> OwnedFrame {
         let LentFrame { frame, loan } = self;
         let (checksum, gso) = (frame.checksum(), frame.gso());
         let bytes = frame.into_data();
         loan.taken = true;
-        let bytes = match loan.block {
+        let bytes = match loan.block.filter(|block| {
+            // SAFETY: the source keeps the block alive for the lifetime of the loan.
+            let capacity = unsafe { block.as_ref() }.len();
+            bytes.len() > 4096 || bytes.len() > capacity / 8
+        }) {
             Some(block) => {
                 // SAFETY: the source holds the block for as long as the frame is lent, and the
                 // batch that lent it is still borrowed: the block is alive and shared from here.
@@ -1088,15 +1239,43 @@ impl OwnedFrame {
         self.checksum = frame.checksum();
     }
 
-    /// The packets the frame stands for, cut where they lie, as [`Frame::segments`].
-    pub fn segments(&mut self) -> Segments<'_> {
-        self.frame().into_segments()
+    /// Consumes the frame and lends its individual packets without copying the payload.
+    pub fn segments(self) -> OwnedSegments {
+        let cursor = SegmentCursor::new(self.data(), self.link, self.checksum, self.gso);
+        OwnedSegments {
+            frame: self,
+            cursor,
+        }
+    }
+
+    /// Visits the packets as adjusted headers and borrowed payloads, leaving the frame intact.
+    pub fn segment_views(&self) -> SegmentViews<'_> {
+        SegmentViews::new(self.data(), self.link, self.checksum, self.gso)
     }
 
     /// The frame over its own bytes.
     fn frame(&mut self) -> Frame<'_> {
         let (link, checksum, gso) = (self.link, self.checksum, self.gso);
         Frame::trusted(self.data_mut(), link, checksum, gso)
+    }
+}
+
+/// An owned frame being cut in place into its constituent packets.
+pub struct OwnedSegments {
+    frame: OwnedFrame,
+    cursor: SegmentCursor,
+}
+
+impl OwnedSegments {
+    /// How many packets there are in all.
+    pub fn count(&self) -> usize {
+        self.cursor.count()
+    }
+
+    /// The next packet, valid until the next call to this method.
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> Option<Frame<'_>> {
+        self.cursor.next(self.frame.data_mut())
     }
 }
 
@@ -1231,7 +1410,10 @@ mod tests {
     #[test]
     fn submission_reserves_before_io_and_keeps_only_the_unwritten_suffix() {
         #[derive(Clone, Default)]
-        struct OneWrite(usize);
+        struct OneWrite {
+            calls: usize,
+            fail: bool,
+        }
 
         impl Wait for OneWrite {
             #[cfg(feature = "std")]
@@ -1249,9 +1431,13 @@ mod tests {
                 BARE
             }
 
-            fn write(&mut self, _: &impl Writes, _: &mut WriterStats) -> io::Result<usize> {
-                self.0 += 1;
-                Ok(1)
+            fn write(&mut self, _: &impl Writes, _: &mut WriterStats) -> Submission {
+                self.calls += 1;
+                if self.fail {
+                    Err(SubmitError::new(1, io::ErrorKind::Other.into()))
+                } else {
+                    Ok(1)
+                }
             }
 
             fn try_clone(&self) -> io::Result<Self> {
@@ -1263,7 +1449,11 @@ mod tests {
         let mut stats = WriterStats::default();
         let mut backlog = Backlog::default();
         let mut plan = Plan::new();
-        let packets = [Packet::new(b"first"), Packet::new(b"second")];
+        let packets = [
+            Packet::new(b"first"),
+            Packet::new(b"second"),
+            Packet::new(b"third"),
+        ];
         plan.plan(&sink.takes(), &packets).unwrap();
         let writes = plan.writes(&packets);
         assert!(
@@ -1271,7 +1461,7 @@ mod tests {
                 .submit(&mut sink, &writes, usize::MAX, packets.len(), &mut stats)
                 .is_err()
         );
-        assert_eq!(sink.0, 0);
+        assert_eq!(sink.calls, 0);
         assert_eq!(stats.packets, 0);
         backlog
             .submit(
@@ -1282,12 +1472,48 @@ mod tests {
                 &mut stats,
             )
             .unwrap();
-        assert_eq!(backlog.count(), 1);
+        assert_eq!(backlog.count(), 2);
         let mut pending = Vec::new();
         gather(&backlog, 0, &mut pending);
         assert_eq!(pending, b"second");
-        assert_eq!(sink.0, 1);
-        assert_eq!(stats.packets, 2);
+        assert_eq!(sink.calls, 1);
+        assert_eq!(stats.packets, 3);
+
+        sink.fail = true;
+        let failure = backlog.drain(&mut sink, &mut stats).unwrap_err();
+        assert_eq!(failure.kind(), io::ErrorKind::Other);
+        assert_eq!(
+            backlog.pending(),
+            PendingWrites {
+                writes: 1,
+                wire_bytes: 5
+            }
+        );
+        gather(&backlog, 0, &mut pending);
+        assert_eq!(pending, b"third");
+        sink.fail = false;
+        assert!(backlog.drain(&mut sink, &mut stats).unwrap());
+
+        sink.fail = true;
+        let failure = backlog
+            .submit(
+                &mut sink,
+                &writes,
+                plan.wire_bytes(),
+                packets.len(),
+                &mut stats,
+            )
+            .unwrap_err();
+        assert_eq!(failure.kind(), io::ErrorKind::Other);
+        assert_eq!(
+            backlog.pending(),
+            PendingWrites {
+                writes: 2,
+                wire_bytes: 11
+            }
+        );
+        gather(&backlog, 0, &mut pending);
+        assert_eq!(pending, b"second");
     }
 
     #[test]
@@ -1298,7 +1524,7 @@ mod tests {
 
     #[test]
     fn a_frame_taken_out_keeps_its_block_after_the_reader_let_go() {
-        let (pool, mut blocks) = crate::block::Pool::new(64, 1).unwrap();
+        let (pool, mut blocks) = crate::block::Pool::new(16, 1).unwrap();
         let block = blocks.remove(0);
         // SAFETY: the block is held alone, and nothing else refers to its memory.
         let raw = unsafe { std::slice::from_raw_parts_mut(block.start().as_ptr(), block.len()) };
@@ -1318,12 +1544,43 @@ mod tests {
             loan: &mut loan,
         };
         let mut owned = frame.into_owned();
+        assert!(matches!(owned.bytes, OwnedBytes::Pooled { .. }));
         drop((block, blocks, pool));
         assert_eq!(owned.data(), b"abcd");
         owned.data_mut()[0] = b'X';
         assert_eq!(owned.data(), b"Xbcd");
         #[cfg(feature = "bytes")]
         assert_eq!(bytes::Bytes::from(owned), &b"Xbcd"[..]);
+    }
+
+    #[test]
+    fn small_owned_frames_leave_their_receive_block_reusable() {
+        let (_, mut blocks) = crate::block::Pool::new(65_536, 1).unwrap();
+        let block = blocks.remove(0);
+        // SAFETY: this block has just been allocated and is exclusively owned.
+        let raw = unsafe { core::slice::from_raw_parts_mut(block.start().as_ptr(), 1500) };
+        raw.fill(42);
+        let mut loan = Loan::new(
+            raw,
+            Decoded {
+                start: 0,
+                len: raw.len(),
+                link: 0,
+                checksum: Checksum::Unverified,
+                gso: None,
+            },
+            Some(&block),
+        );
+        // SAFETY: this is the sole loan of the freshly filled block.
+        let frame = Frame::trusted(unsafe { loan.bytes() }, 0, Checksum::Unverified, None);
+        let owned = LentFrame {
+            frame,
+            loan: &mut loan,
+        }
+        .into_owned();
+        assert!(matches!(owned.bytes, OwnedBytes::Copied(_)));
+        assert_eq!(Arc::strong_count(&block), 1);
+        assert_eq!(owned.data(), &[42; 1500]);
     }
 
     #[test]

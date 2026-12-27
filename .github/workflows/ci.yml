@@ -176,7 +176,15 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - run: rustup target add aarch64-apple-ios
-      - run: cargo check --locked --all-features --target aarch64-apple-ios
+      - name: Compile iOS and inspect imported symbols
+        run: |
+          cargo rustc --locked --all-features --lib --target aarch64-apple-ios -- \
+            "--emit=obj=$RUNNER_TEMP/fastun-ios.o" -Ccodegen-units=1
+          xcrun nm -u "$RUNNER_TEMP/fastun-ios.o" > "$RUNNER_TEMP/fastun-ios-symbols"
+          if grep -E '_(recvmsg_x|sendmsg_x)$' "$RUNNER_TEMP/fastun-ios-symbols"; then
+            echo '::error::the iOS object imports a private batched socket entry point'
+            exit 1
+          fi
 
   openbsd:
     runs-on: ubuntu-24.04

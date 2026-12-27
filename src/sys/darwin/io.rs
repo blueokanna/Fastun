@@ -1,6 +1,4 @@
-//! How the queues of the Apple systems move more than one frame per call: a utun socket hands
-//! over and takes many packets as the messages of one `recvmsg_x` or `sendmsg_x`, and a BPF
-//! device hands over every frame it holds in one read.
+//! Datagram I/O for utun sockets and capture records for macOS BPF devices.
 
 use std::io::{Error, ErrorKind, Result};
 #[cfg(target_os = "macos")]
@@ -10,16 +8,24 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::wire::Writes as List;
 
-use super::sys::{msghdr_x, recvmsg_x, sendmsg_x};
+use super::sys::msghdr_x;
+#[cfg(all(target_os = "macos", feature = "macos-batch"))]
+use super::sys::{recvmsg_x, sendmsg_x};
 #[cfg(target_os = "macos")]
 use crate::block::Memory;
-use crate::io::{Filled, ReaderStats, WriterStats};
+use crate::io::{Filled, ReaderStats, Submission, SubmitError, WriterStats};
 #[cfg(target_os = "macos")]
 use crate::sys::unix::transport::SLOT;
-use crate::sys::unix::transport::{Found, IoVecs, Read, Slots, Write, Wrote, retry, wrote};
+use crate::sys::unix::transport::{
+    Found, IoVecs, Read, Slots, Write, Wrote, retry, write_failure, wrote,
+};
 
 /// Packets sent with one `sendmsg_x` at most.
-const SEND_BATCH: usize = 256;
+const SEND_BATCH: usize = if cfg!(all(target_os = "macos", feature = "macos-batch")) {
+    256
+} else {
+    1
+};
 
 /// The headers of the messages of one call, each over a run of entries of a scatter list.
 #[derive(Default)]
@@ -79,10 +85,17 @@ pub struct MessageReads {
 }
 
 /// The most messages one `recvmsg_x` may name.
-const MESSAGES: usize = 1024;
+const MESSAGES: usize = if cfg!(all(target_os = "macos", feature = "macos-batch")) {
+    1024
+} else {
+    1
+};
 
 impl MessageReads {
     pub(super) fn new() -> MessageReads {
+        if MESSAGES == 1 {
+            return Self::taking(1);
+        }
         let mut most: libc::c_uint = 0;
         let mut length = size_of::<libc::c_uint>();
         // SAFETY: the name is NUL-terminated, `most` is writable for `length` bytes, and nothing
@@ -144,15 +157,7 @@ impl Read for MessageReads {
             }
             headers.link(rooms.as_mut_ptr(), rooms.len());
             stats.calls += 1;
-            // SAFETY: every message points at a slot of its own, which is writable.
-            let result = retry(|| unsafe {
-                recvmsg_x(
-                    fd,
-                    headers.0.as_mut_ptr(),
-                    headers.0.len() as libc::c_uint,
-                    libc::MSG_DONTWAIT,
-                )
-            });
+            let result = receive(fd, &mut headers.0);
             match result {
                 Ok(received) if received <= asked => {
                     for (index, header) in headers.0[..received].iter().enumerate() {
@@ -178,6 +183,9 @@ impl Read for MessageReads {
                         "invalid recvmsg_x message count",
                     ));
                 }
+                Err(error) if asked > 1 && error.raw_os_error() == Some(libc::ENOSYS) => {
+                    *most = 1;
+                }
                 Err(error) if error.kind() == ErrorKind::WouldBlock => break Filled::dry(),
                 Err(error) => break Filled::failed(error),
             }
@@ -186,6 +194,34 @@ impl Read for MessageReads {
         headers.0.clear();
         filled
     }
+}
+
+fn receive(fd: RawFd, headers: &mut [msghdr_x]) -> Result<usize> {
+    if let [header] = headers {
+        // SAFETY: zero initializes the unused address and control fields of msghdr.
+        let mut message: libc::msghdr = unsafe { core::mem::zeroed() };
+        message.msg_iov = header.msg_iov;
+        message.msg_iovlen = header.msg_iovlen;
+        // SAFETY: the iovec points to the writable receive slot for this message.
+        header.msg_datalen =
+            retry(|| unsafe { libc::recvmsg(fd, &mut message, libc::MSG_DONTWAIT) })?;
+        header.msg_flags = message.msg_flags;
+        return Ok(1);
+    }
+    #[cfg(all(target_os = "macos", feature = "macos-batch"))]
+    {
+        // SAFETY: each header uses its own writable slot and outlives the call.
+        retry(|| unsafe {
+            recvmsg_x(
+                fd,
+                headers.as_mut_ptr(),
+                headers.len() as libc::c_uint,
+                libc::MSG_DONTWAIT,
+            )
+        })
+    }
+    #[cfg(not(all(target_os = "macos", feature = "macos-batch")))]
+    Err(Error::from_raw_os_error(libc::ENOSYS))
 }
 
 /// Writes a utun socket: a write per message, its pieces gathered, and up to 256 messages per
@@ -203,7 +239,7 @@ pub struct MessageWrites {
 }
 
 impl Write for MessageWrites {
-    fn write(&mut self, fd: RawFd, list: &impl List, stats: &mut WriterStats) -> Result<usize> {
+    fn write(&mut self, fd: RawFd, list: &impl List, stats: &mut WriterStats) -> Submission {
         let MessageWrites { iov, headers, turn } = self;
         let total = list.count();
         let mut next = 0;
@@ -213,7 +249,9 @@ impl Write for MessageWrites {
             // Up to the first empty write: the system says of a call with an empty message that
             // it took the messages before it, and sends none of them.
             for index in next..total.min(next + SEND_BATCH) {
-                let pieces = iov.gather(list, index)?;
+                let pieces = iov
+                    .gather(list, index)
+                    .map_err(|error| SubmitError::new(next, error))?;
                 if pieces == 0 {
                     break;
                 }
@@ -221,7 +259,7 @@ impl Write for MessageWrites {
             }
             let chunk = headers.0.len();
             if chunk == 0 {
-                stats.dropped += 1;
+                stats.dropped(|drops| &mut drops.invalid, 1);
                 next += 1;
                 continue;
             }
@@ -232,7 +270,8 @@ impl Write for MessageWrites {
             };
             iov.clear();
             headers.0.clear();
-            let sent = sent?;
+            let sent =
+                sent.map_err(|failure| SubmitError::new(next + failure.retired, failure.error))?;
             next += sent;
             if sent < chunk {
                 break;
@@ -251,12 +290,13 @@ impl Write for MessageWrites {
 
 /// Sends the messages in order until the socket has no room. Returns how many it took, those
 /// it refused on their own among them.
-fn send(fd: RawFd, headers: &[msghdr_x], stats: &mut WriterStats) -> Result<usize> {
+fn send(fd: RawFd, headers: &[msghdr_x], stats: &mut WriterStats) -> Submission {
     let mut sent = 0;
-    while sent < headers.len() {
+    #[cfg(all(target_os = "macos", feature = "macos-batch"))]
+    while headers.len() - sent > 1 {
         let left = &headers[sent..];
         stats.calls += 1;
-        // SAFETY: every message points at pieces that the list lends for this call.
+        // SAFETY: the headers and all referenced slices are live for this call.
         match retry(|| unsafe {
             sendmsg_x(
                 fd,
@@ -265,18 +305,53 @@ fn send(fd: RawFd, headers: &[msghdr_x], stats: &mut WriterStats) -> Result<usiz
                 libc::MSG_DONTWAIT,
             )
         }) {
-            Ok(0) => break,
-            Ok(taken) => {
+            Ok(0) => return Ok(sent),
+            Ok(taken) if taken <= left.len() => {
                 sent += taken;
                 stats.writes += taken as u64;
             }
-            Err(error) => match wrote(Err(error), stats)? {
-                Wrote::Taken => sent += 1,
-                Wrote::Full => break,
-            },
+            Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(sent),
+            Err(error) if error.raw_os_error() == Some(libc::ENOSYS) => break,
+            result => {
+                stats.dropped(|drops| &mut drops.indeterminate, left.len());
+                let error = result.err().unwrap_or_else(|| {
+                    Error::new(ErrorKind::InvalidData, "invalid sendmsg_x message count")
+                });
+                return Err(SubmitError::new(headers.len(), error));
+            }
+        }
+    }
+    while sent < headers.len() {
+        let result = send_one(fd, &headers[sent], stats);
+        match wrote(result, stats) {
+            Ok(Wrote::Taken) => sent += 1,
+            Ok(Wrote::Full) => break,
+            Err(error) => return Err(write_failure(sent, error, stats)),
         }
     }
     Ok(sent)
+}
+
+fn send_one(fd: RawFd, header: &msghdr_x, stats: &mut WriterStats) -> Result<()> {
+    // SAFETY: the linked iovecs belong to the frame being submitted and are initialized.
+    let parts = unsafe { core::slice::from_raw_parts(header.msg_iov, header.msg_iovlen as usize) };
+    let size = parts
+        .iter()
+        .fold(0usize, |size, part| size.saturating_add(part.iov_len));
+    if size == 0 || size > isize::MAX as usize {
+        return Err(Error::from_raw_os_error(libc::EMSGSIZE));
+    }
+    // SAFETY: the unused address and control fields are zero, and the iovecs are live.
+    let mut message: libc::msghdr = unsafe { core::mem::zeroed() };
+    message.msg_iov = header.msg_iov;
+    message.msg_iovlen = header.msg_iovlen;
+    stats.calls += 1;
+    // SAFETY: the message and its readable slices live through this synchronous call.
+    let written = retry(|| unsafe { libc::sendmsg(fd, &message, libc::MSG_DONTWAIT) })?;
+    if written != size {
+        return Err(ErrorKind::WriteZero.into());
+    }
+    Ok(())
 }
 
 /// Reads a BPF device: one read takes every frame that came in since the last one, each behind
@@ -347,16 +422,16 @@ impl Read for BpfReads {
             // it may be unaligned.
             let header =
                 unsafe { std::ptr::read_unaligned(base.add(self.held.start).cast::<bpf_hdr>()) };
-            let (start, len) = (
-                self.held.start + usize::from(header.bh_hdrlen),
-                header.bh_caplen as usize,
-            );
-            let next = (start + len).next_multiple_of(BPF_ALIGNMENT);
-            if start + len > self.held.end || next <= self.held.start {
+            let header_len = usize::from(header.bh_hdrlen);
+            let len = header.bh_caplen as usize;
+            const MIN_HEADER: usize = core::mem::offset_of!(bpf_hdr, bh_hdrlen) + size_of::<u16>();
+            if header_len < MIN_HEADER || header_len.saturating_add(len) > self.held.len() {
                 stats.malformed += 1;
                 self.held = 0..0;
                 break;
             }
+            let start = self.held.start + header_len;
+            let next = (start + len).next_multiple_of(BPF_ALIGNMENT);
             self.held.start = next.min(self.held.end);
             if len > 0 && header.bh_caplen == header.bh_datalen {
                 // SAFETY: the frame lies inside what was read, apart from every other frame.
@@ -388,17 +463,17 @@ pub struct BpfWrites {
 
 #[cfg(target_os = "macos")]
 impl Write for BpfWrites {
-    fn write(&mut self, fd: RawFd, list: &impl List, stats: &mut WriterStats) -> Result<usize> {
+    fn write(&mut self, fd: RawFd, list: &impl List, stats: &mut WriterStats) -> Submission {
         for index in 0..list.count() {
-            match self.iov.write_frame(fd, list, index, stats) {
-                Ok(()) => stats.writes += 1,
-                Err(error)
-                    if error.kind() == ErrorKind::WriteZero
-                        || matches!(error.raw_os_error(), Some(libc::EBADF | libc::ENXIO)) =>
-                {
-                    return Err(error);
+            let result = self.iov.write_frame(fd, list, index, stats);
+            match wrote(result, stats) {
+                Ok(Wrote::Taken) => (),
+                // A BPF descriptor has no write readiness to wait on.
+                Ok(Wrote::Full) => stats.dropped(|drops| &mut drops.no_buffer, 1),
+                Err(error) if error.kind() == ErrorKind::InvalidInput => {
+                    stats.dropped(|drops| &mut drops.invalid, 1)
                 }
-                Err(_) => stats.dropped += 1,
+                Err(error) => return Err(write_failure(index, error, stats)),
             }
         }
         Ok(list.count())
@@ -459,6 +534,24 @@ mod tests {
     }
 
     #[test]
+    fn single_message_receive_reports_truncation() {
+        let (near, far) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        near.send(b"12345").unwrap();
+        let mut storage = [0u8; 4];
+        let mut room = libc::iovec {
+            iov_base: storage.as_mut_ptr().cast(),
+            iov_len: storage.len(),
+        };
+        let mut headers = Headers::default();
+        headers.push(1);
+        headers.link(&mut room, 1);
+        assert_eq!(receive(far.as_raw_fd(), &mut headers.0).unwrap(), 1);
+        assert_ne!(headers.0[0].msg_flags & libc::MSG_TRUNC, 0);
+        assert_eq!(headers.0[0].msg_datalen, storage.len());
+        assert_eq!(&storage, b"1234");
+    }
+
+    #[test]
     fn messages_cross_a_socket_a_batch_per_call() {
         let (near, far) = pair();
         let family = (libc::AF_INET6 as u32).to_be_bytes().to_vec();
@@ -501,7 +594,7 @@ mod tests {
         assert!(filled.dry && filled.error.is_none());
         let (found, filled) = read(&mut reads, &far, &mut slots, 8, &mut reader);
         assert!(found.is_empty() && filled.dry && filled.error.is_none());
-        assert_eq!(reader.calls, 3);
+        assert_eq!(reader.calls, if reads.most == 1 { 7 } else { 3 });
     }
 
     /// The system takes no more messages per call than `kern.ipc.maxrecvmsgx`: a batch of more
@@ -572,7 +665,7 @@ mod tests {
         let (found, filled) = read(&mut reads, &far, &mut slots, frames, &mut stats);
         assert!(filled.dry && filled.error.is_none(), "{:?}", filled.error);
         assert_eq!(found, sent);
-        assert_eq!(stats.calls, 1);
+        assert_eq!(stats.calls, if MESSAGES == 1 { 11 } else { 1 });
     }
 
     /// The system says of a `sendmsg_x` with an empty message that it took the messages before
@@ -647,7 +740,8 @@ mod tests {
         let error = MessageWrites::default()
             .write(-1, &list, &mut WriterStats::default())
             .unwrap_err();
-        assert_eq!(error.raw_os_error(), Some(libc::EBADF));
+        assert_eq!(error.retired, 0);
+        assert_eq!(error.error.raw_os_error(), Some(libc::EBADF));
         let filled = MessageReads::new().read(
             -1,
             &mut Slots::new(1).unwrap(),

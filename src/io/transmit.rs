@@ -7,10 +7,10 @@ use crate::wire::Writes;
 
 use super::{Sink, WriterStats};
 
-/// Device writes retained by a writer after backpressure.
+/// Outstanding device writes, including submissions whose completion has yet to be collected.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PendingWrites {
-    /// Number of encoded writes awaiting delivery to the device.
+    /// Number of outstanding encoded writes.
     pub writes: usize,
     /// Remaining encoded bytes, including device prefixes.
     pub wire_bytes: usize,
@@ -55,8 +55,16 @@ impl Backlog {
             .try_reserve_exact(writes.count())
             .map_err(io::reserve_error)?;
         stats.packets += packets as u64;
-        let consumed = sink.write(writes, stats)?;
-        self.keep(writes, consumed, wire_bytes)
+        let result = sink.write(writes, stats);
+        let retired = match &result {
+            Ok(count) => *count,
+            Err(failure) => failure.retired,
+        };
+        if let Err(error) = self.keep(writes, retired, wire_bytes) {
+            stats.dropped(|drops| &mut drops.invalid, writes.count() - retired);
+            return Err(error);
+        }
+        result.map(|_| ()).map_err(|failure| failure.error)
     }
 
     pub(super) fn drain(
@@ -69,10 +77,9 @@ impl Backlog {
                 self.done(count);
                 Ok(self.is_empty())
             }
-            Err(error) => {
-                // A failed backend call may have consumed an unknown prefix.
-                self.clear();
-                Err(error)
+            Err(failure) => {
+                self.done(failure.retired);
+                Err(failure.error)
             }
         }
     }
@@ -112,7 +119,7 @@ impl Backlog {
         }
     }
 
-    fn clear(&mut self) {
+    pub(super) fn clear(&mut self) {
         self.bytes.clear();
         self.ends.clear();
         self.next = 0;

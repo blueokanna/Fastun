@@ -94,7 +94,7 @@ impl crate::sys::Tunnel for Tap {
         Ok(Tap {
             interface,
             peer,
-            queue: Arc::new(Queue::read_only_readiness(bpf)),
+            queue: Arc::new(Queue::new(bpf)),
             pair,
         })
     }

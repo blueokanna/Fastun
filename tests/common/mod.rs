@@ -637,7 +637,7 @@ pub async fn reflect<L: Layer>(
             Mode::Split | Mode::Pieces => {
                 let mut used = 0;
                 let mut rejoinable = 0;
-                for mut frame in batch.frames() {
+                for frame in batch.frames() {
                     if frame.gso().is_some() {
                         counters.segments.fetch_add(1, Ordering::Relaxed);
                     }

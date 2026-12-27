@@ -185,13 +185,12 @@ fn gone() -> Error {
     Error::new(ErrorKind::BrokenPipe, "the Wintun adapter is gone")
 }
 
-/// Sleeps while the send ring is full: Wintun has no event for room in the ring. The sleep is
-/// as long as a flow of 8 Gbit/s takes to fill a quarter of the ring, so that the driver does
-/// not run out of packets meanwhile, and the writer then finds room for many packets at once:
-/// the driver takes those faster than packets that trickle in one by one. A timer of the
-/// system keeps the time, to a fraction of a millisecond with any runtime and with none.
+const FIRST_RETRY: Duration = Duration::from_micros(64);
+const MAX_RETRY: Duration = Duration::from_millis(2);
+
+/// Wintun has no send-ready event. Increase the timer delay only while writes make no progress.
 struct Backoff {
-    nap: Duration,
+    delay: Duration,
     watch: Watch,
     timer: Timer,
     /// The timer is set and a task waits for it.
@@ -199,19 +198,25 @@ struct Backoff {
 }
 
 impl Backoff {
-    fn new(ring_capacity: u32) -> Result<Backoff> {
-        // 8 Gbit/s are a byte each nanosecond.
-        let nap = Duration::from_nanos(u64::from(ring_capacity) / 4);
+    fn new() -> Result<Backoff> {
         Ok(Backoff {
-            nap,
+            delay: Duration::ZERO,
             timer: Timer::new()?,
             watch: Watch::new()?,
             napping: false,
         })
     }
 
-    /// A write went through: a task that waited for the timer no longer does.
+    fn ring_full(&mut self) {
+        self.delay = (self.delay * 2).clamp(FIRST_RETRY, MAX_RETRY);
+    }
+
     fn reset(&mut self) {
+        self.delay = Duration::ZERO;
+        self.cancel_wait();
+    }
+
+    fn cancel_wait(&mut self) {
         if self.napping {
             self.watch.disarm();
             self.napping = false;
@@ -220,7 +225,7 @@ impl Backoff {
 
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
         if !self.napping {
-            self.timer.set(self.nap)?;
+            self.timer.set(self.delay)?;
             self.napping = true;
         }
         let timer = self.timer.handle();
@@ -233,8 +238,8 @@ impl Backoff {
     }
 
     fn block(&mut self, signal: Option<&Signal>, deadline: Option<Instant>) -> Result<()> {
-        self.reset();
-        self.timer.set(self.nap)?;
+        self.cancel_wait();
+        self.timer.set(self.delay)?;
         wait(Some(self.timer.handle()), signal, deadline, None)
     }
 }
@@ -247,7 +252,7 @@ pub struct Sink {
 
 impl Sink {
     pub(super) fn new(tunnel: Arc<Tun>) -> Result<Sink> {
-        let backoff = Backoff::new(tunnel.ring_capacity())?;
+        let backoff = Backoff::new()?;
         Ok(Sink { tunnel, backoff })
     }
 }
@@ -275,19 +280,25 @@ impl crate::io::Sink for Sink {
 
     /// Copies each write into the send ring until the ring is full. While the device is down,
     /// packets are lost.
-    fn write(&mut self, list: &impl Writes, stats: &mut WriterStats) -> Result<usize> {
+    fn write(&mut self, list: &impl Writes, stats: &mut WriterStats) -> crate::io::Submission {
         let session = self.tunnel.session();
         // Wintun reservations cannot be cancelled. Capture the actual slices before
         // reserving so user-defined AsRef implementations never run with a live slot.
         let mut parts = [&[][..]; MAX_PIECES];
         for index in 0..list.count() {
-            let (count, size) = capture(list, index, &mut parts)?;
-            let Some(session) = session.as_deref().filter(|_| size > 0) else {
-                stats.dropped += 1;
+            let failure = |error| crate::io::SubmitError::new(index, error);
+            let (count, size) = capture(list, index, &mut parts).map_err(failure)?;
+            if size == 0 {
+                stats.dropped(|drops| &mut drops.invalid, 1);
+                continue;
+            }
+            let Some(session) = session.as_deref() else {
+                stats.dropped(|drops| &mut drops.link_down, 1);
                 self.backoff.reset();
                 continue;
             };
-            let Some(packet) = allocate(session, size, stats)? else {
+            let Some(packet) = allocate(session, size, stats).map_err(failure)? else {
+                self.backoff.ring_full();
                 return Ok(index);
             };
             // SAFETY: the driver lends `size` writable bytes until the packet is sent.
@@ -349,5 +360,26 @@ fn allocate(session: &Session, size: usize, stats: &mut WriterStats) -> Result<O
         ERROR_BUFFER_OVERFLOW => Ok(None),
         ERROR_HANDLE_EOF => Err(gone()),
         code => Err(Error::from_raw_os_error(code as i32)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ring_retries_back_off_until_a_write_makes_progress() {
+        let mut retry = Backoff::new().unwrap();
+        retry.ring_full();
+        assert_eq!(retry.delay, FIRST_RETRY);
+        retry.ring_full();
+        assert_eq!(retry.delay, FIRST_RETRY * 2);
+        for _ in 0..32 {
+            retry.ring_full();
+        }
+        assert_eq!(retry.delay, MAX_RETRY);
+        retry.reset();
+        retry.ring_full();
+        assert_eq!(retry.delay, FIRST_RETRY);
     }
 }

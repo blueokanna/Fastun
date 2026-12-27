@@ -214,6 +214,7 @@ impl super::Adopt for Tun {
 impl Tun {
     /// Finds the utun interface that Network Extension opened for this process's packet
     /// tunnel provider, and adopts a duplicate of its descriptor.
+    #[cfg(target_os = "macos")]
     pub fn packet_tunnel() -> Result<Tun> {
         // SAFETY: plain query of the descriptor table's size.
         let limit = unsafe { libc::getdtablesize() }.max(0);

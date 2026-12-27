@@ -1,22 +1,18 @@
-//! TUN batching with registered buffers. The kernel owns a pin on any in-flight page.
+//! TUN receive batching with registered buffers. The kernel pins every in-flight page.
 
 use std::io::{Error, ErrorKind, Result};
 use std::ops::Range;
 use std::os::fd::RawFd;
 use std::ptr::{self, NonNull};
 
-use crate::wire::Writes as List;
 use io_uring::{IoUring, Probe, opcode, squeue, types};
 
 use super::kernel_version;
 use crate::device::{Options, Uring};
-use crate::io::{Filled, ReaderStats, WriterStats};
-use crate::sys::unix::transport::{
-    BATCH_BYTES, Each, Found, Gathered, Read, SLOT, Slots, Write, Wrote, nothing, read_each, wrote,
-};
+use crate::io::{Filled, ReaderStats};
+use crate::sys::unix::transport::{Each, Found, Read, SLOT, Slots, nothing, read_each};
 
 const RX_ENTRIES: usize = 8;
-const TX_ENTRIES: usize = 64;
 const STREAM_OFFSET: u64 = u64::MAX;
 
 pub(super) type Mode = Uring;
@@ -24,17 +20,17 @@ pub(super) type Mode = Uring;
 pub(super) fn choose(options: &Options) -> Result<Mode> {
     match options.uring {
         Uring::Off => Ok(Uring::Off),
-        Uring::Auto => Ok(adopted()),
+        Uring::Auto => Ok(if available().is_ok() {
+            Uring::Auto
+        } else {
+            Uring::Off
+        }),
         Uring::Required => available().map(|()| Uring::Required),
     }
 }
 
 pub(super) fn adopted() -> Mode {
-    if available().is_ok() {
-        Uring::Auto
-    } else {
-        Uring::Off
-    }
+    Uring::Off
 }
 
 fn available() -> Result<()> {
@@ -46,18 +42,26 @@ fn available() -> Result<()> {
     }
     let mut ring = RegisteredRing::new(2, 4096)?;
     let mut probe = Probe::new();
-    ring.ring.submitter().register_probe(&mut probe)?;
-    if !probe.is_supported(opcode::ReadFixed::CODE) || !probe.is_supported(opcode::WriteFixed::CODE)
-    {
+    retry_interrupted(|| ring.ring.submitter().register_probe(&mut probe))?;
+    if !probe.is_supported(opcode::ReadFixed::CODE) {
         return Err(Error::new(
             ErrorKind::Unsupported,
-            "io_uring fixed reads and writes are unavailable",
+            "io_uring fixed reads are unavailable",
         ));
     }
     // SAFETY: the probe request references no buffers or descriptors.
     unsafe { ring.ring.submission().push(&opcode::Nop::new().build()) }.map_err(Error::other)?;
-    ring.ring.submit_and_wait(1)?;
+    retry_interrupted(|| ring.ring.submit_and_wait(1))?;
     Ok(())
+}
+
+fn retry_interrupted<T>(mut call: impl FnMut() -> Result<T>) -> Result<T> {
+    loop {
+        match call() {
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
 }
 
 struct Mapping {
@@ -117,29 +121,22 @@ struct RegisteredRing {
     area: Mapping,
 }
 
-#[derive(Clone, Copy)]
-enum Operation {
-    Read,
-    Write,
-}
-
 impl RegisteredRing {
     fn new(entries: usize, bytes: usize) -> Result<Self> {
         let area = Mapping::new(bytes)?;
-        let ring = IoUring::new(entries as u32)?;
+        let ring = retry_interrupted(|| IoUring::new(entries as u32))?;
         let region = libc::iovec {
             iov_base: area.base.as_ptr().cast(),
             iov_len: bytes,
         };
         // SAFETY: `area` stays mapped until after `ring` closes. Only fixed operations use it.
-        unsafe { ring.submitter().register_buffers(&[region]) }?;
+        retry_interrupted(|| unsafe { ring.submitter().register_buffers(&[region]) })?;
         Ok(Self { ring, area })
     }
 
     fn execute(
         &mut self,
         fd: RawFd,
-        operation: Operation,
         spans: &[Range<usize>],
         results: &mut [i32],
         calls: &mut u64,
@@ -149,27 +146,15 @@ impl RegisteredRing {
             for (index, span) in spans.iter().enumerate() {
                 let address = self.area.base.as_ptr().wrapping_add(span.start);
                 let len = span.len() as u32;
-                let (entry, link) = match operation {
-                    Operation::Read => (
-                        opcode::ReadFixed::new(types::Fd(fd), address, len, 0)
-                            .offset(STREAM_OFFSET)
-                            .rw_flags(libc::RWF_NOWAIT)
-                            .build(),
-                        // A short read is a frame. Keep the chain ordered even on short reads.
-                        squeue::Flags::IO_HARDLINK,
-                    ),
-                    Operation::Write => (
-                        opcode::WriteFixed::new(types::Fd(fd), address, len, 0)
-                            .offset(STREAM_OFFSET)
-                            .rw_flags(libc::RWF_NOWAIT)
-                            .build(),
-                        squeue::Flags::IO_LINK,
-                    ),
-                };
+                let entry = opcode::ReadFixed::new(types::Fd(fd), address, len, 0)
+                    .offset(STREAM_OFFSET)
+                    .rw_flags(libc::RWF_NOWAIT)
+                    .build();
                 let entry = if index + 1 == spans.len() {
                     entry
                 } else {
-                    entry.flags(link)
+                    // A short read is a frame. Keep the chain ordered even on short reads.
+                    entry.flags(squeue::Flags::IO_HARDLINK)
                 };
                 // SAFETY: the SQE addresses only the registered mapping, in a disjoint span for
                 // each read. On any error the caller drops the ring before reusing its storage.
@@ -278,13 +263,7 @@ impl Read for Reads {
         let count = self.ahead.min(ring.area.len / SLOT);
         let spans: [_; RX_ENTRIES] = std::array::from_fn(|index| index * SLOT..(index + 1) * SLOT);
         let mut results = [0; RX_ENTRIES];
-        if let Err(error) = ring.execute(
-            fd,
-            Operation::Read,
-            &spans[..count],
-            &mut results,
-            &mut stats.calls,
-        ) {
+        if let Err(error) = ring.execute(fd, &spans[..count], &mut results, &mut stats.calls) {
             self.backend.ring = None;
             return Filled::failed(error);
         }
@@ -332,133 +311,11 @@ impl Read for Reads {
     }
 }
 
-pub struct Writes {
-    backend: Backend,
-    direct: Gathered,
-}
-
-impl Writes {
-    pub(super) fn new(mode: Mode) -> Result<Self> {
-        Ok(Self {
-            backend: Backend::open(mode, TX_ENTRIES, BATCH_BYTES)?,
-            direct: Gathered::default(),
-        })
-    }
-}
-
-impl Write for Writes {
-    fn write(&mut self, fd: RawFd, list: &impl List, stats: &mut WriterStats) -> Result<usize> {
-        let mut sent = 0;
-        let mut spans = [const { 0..0 }; TX_ENTRIES];
-        let mut results = [0; TX_ENTRIES];
-        while let Some(ring) = self.backend.ring()? {
-            if list.count() - sent < 2 {
-                break;
-            }
-            let count = stage(ring.area.bytes(), &mut spans, list, sent);
-            if count < 2 {
-                break;
-            }
-            let results = &mut results[..count];
-            if let Err(error) = ring.execute(
-                fd,
-                Operation::Write,
-                &spans[..count],
-                results,
-                &mut stats.calls,
-            ) {
-                self.backend.ring = None;
-                return Err(error);
-            }
-            if refused_fixed(results) {
-                self.backend.unsupported()?;
-                break;
-            }
-            for (index, (&code, span)) in results.iter().zip(&spans[..count]).enumerate() {
-                if code >= 0 && code as usize == span.len() {
-                    stats.writes += 1;
-                    sent += 1;
-                    continue;
-                }
-                if results[index + 1..]
-                    .iter()
-                    .any(|result| *result != -libc::ECANCELED)
-                {
-                    self.backend.ring = None;
-                    return Err(Error::new(
-                        ErrorKind::InvalidData,
-                        "unexpected io_uring write chain result",
-                    ));
-                }
-                if code == -libc::EAGAIN {
-                    return Ok(sent);
-                }
-                if code == -libc::EINTR {
-                    break;
-                }
-                if code >= 0 {
-                    return Err(Error::new(ErrorKind::WriteZero, "short device write"));
-                }
-                if code == -libc::ECANCELED {
-                    return Err(Error::from_raw_os_error(libc::ECANCELED));
-                }
-                match wrote(Err(Error::from_raw_os_error(-code)), stats)? {
-                    Wrote::Taken => sent += 1,
-                    Wrote::Full => return Ok(sent),
-                }
-                break;
-            }
-        }
-        self.direct
-            .write(fd, &Suffix { list, start: sent }, stats)
-            .map(|count| sent + count)
-    }
-
-    fn try_clone(&self) -> Result<Self> {
-        Self::new(
-            if matches!(self.backend.mode, Uring::Auto) && self.backend.ring.is_none() {
-                Uring::Off
-            } else {
-                self.backend.mode
-            },
-        )
-    }
-}
-
 fn refused_fixed(results: &[i32]) -> bool {
     results.first() == Some(&-libc::EOPNOTSUPP)
         && results
             .iter()
             .all(|&code| code == -libc::EOPNOTSUPP || code == -libc::ECANCELED)
-}
-
-fn stage(area: &mut [u8], spans: &mut [Range<usize>], list: &impl List, first: usize) -> usize {
-    let mut end = 0;
-    let mut count = 0;
-    for (span, index) in spans.iter_mut().zip(first..list.count()) {
-        let Ok(size) = crate::wire::gather_into(list, index, &mut area[end..]) else {
-            break;
-        };
-        *span = end..end + size;
-        end += size;
-        count += 1;
-    }
-    count
-}
-
-struct Suffix<'a, W> {
-    list: &'a W,
-    start: usize,
-}
-
-impl<W: List> List for Suffix<'_, W> {
-    fn count(&self) -> usize {
-        self.list.count() - self.start
-    }
-
-    fn pieces<'a>(&'a self, index: usize, each: impl FnMut(&'a [u8])) {
-        self.list.pieces(self.start + index, each);
-    }
 }
 
 #[cfg(test)]
@@ -474,47 +331,14 @@ mod tests {
         auto.unsupported().unwrap();
         assert!(matches!(auto.ring(), Ok(None)));
 
-        let mut required = Writes {
-            backend: Backend {
-                mode: Uring::Required,
-                ring: None,
-            },
-            direct: Gathered::default(),
+        let mut required = Backend {
+            mode: Uring::Required,
+            ring: None,
         };
         assert_eq!(
-            required.backend.unsupported().unwrap_err().raw_os_error(),
+            required.unsupported().unwrap_err().raw_os_error(),
             Some(libc::EOPNOTSUPP)
         );
-        let mut stats = WriterStats::default();
-        let error = required.write(-1, &TestWrites, &mut stats).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Other);
-        assert_eq!(stats.calls, 0);
-    }
-
-    struct TestWrites;
-
-    impl List for TestWrites {
-        fn count(&self) -> usize {
-            2
-        }
-
-        fn pieces<'a>(&'a self, index: usize, mut each: impl FnMut(&'a [u8])) {
-            let [head, body] = [[&b"a"[..], &b"bc"[..]], [&b"def"[..], &b"gh"[..]]][index];
-            each(head);
-            each(body);
-        }
-    }
-
-    #[test]
-    fn staging_submits_only_complete_frames_and_preserves_their_order() {
-        let mut bytes = [0; 8];
-        let mut spans = [const { 0..0 }; 2];
-        assert_eq!(stage(&mut bytes[..7], &mut spans, &TestWrites, 0), 1);
-        assert_eq!(spans, [0..3, 0..0]);
-        assert_eq!(&bytes[..3], b"abc");
-
-        assert_eq!(stage(&mut bytes, &mut spans, &TestWrites, 0), 2);
-        assert_eq!(spans, [0..3, 3..8]);
-        assert_eq!(&bytes, b"abcdefgh");
+        assert!(matches!(required.ring(), Err(error) if error.kind() == ErrorKind::Other));
     }
 }

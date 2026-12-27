@@ -238,6 +238,151 @@ async fn udp_round_trip_uring() {
     udp_round_trip(false, true).await;
 }
 
+#[cfg(all(target_os = "linux", feature = "uring", target_pointer_width = "64"))]
+#[test]
+#[ignore = "creates a TUN interface and requires fixed-buffer io_uring"]
+fn registered_reads_and_gathered_writes_preserve_udp_batch_order() {
+    if !uring_here() {
+        return;
+    }
+    let (_device, mut queues) = builder("ft_fixed")
+        .uring(fastun::Uring::Required)
+        .offload(false)
+        .address(net("10.190.0.1/24"))
+        .build()
+        .unwrap();
+    let (mut reader, mut writer) = queues.pop().unwrap().split_with_capacity(9).unwrap();
+    let timeout = Some(Duration::from_secs(5));
+    reader.set_timeout(timeout);
+    writer.set_timeout(timeout);
+    let socket = std::net::UdpSocket::bind("10.190.0.1:0").unwrap();
+    socket.set_read_timeout(timeout).unwrap();
+
+    // Leave packets queued after the initial direct reads that size the next fixed read.
+    const BURST: u8 = 32;
+    let mut fixed_frame = None;
+    for first in [0, BURST] {
+        for id in first..first + BURST {
+            socket
+                .send_to(&[b'f', b't', id], "10.190.0.2:9000")
+                .unwrap();
+        }
+        let mut next = first;
+        while next < first + BURST {
+            let mut batch = reader.blocking_recv().unwrap();
+            for frame in batch.frames() {
+                if let [b'f', b't', id] = frame.data().get(28..).unwrap_or_default() {
+                    assert_eq!(*id, next);
+                    next += 1;
+                    if fixed_frame.is_none() && frame.block_len().is_none() {
+                        fixed_frame = Some((*id, frame.into_owned()));
+                    }
+                }
+            }
+        }
+    }
+    let (id, retained) = fixed_frame.expect("the receive batch included a registered buffer");
+    assert_eq!(&retained.data()[28..], &[b'f', b't', id]);
+
+    let port = socket.local_addr().unwrap().port();
+    let replies: Vec<_> = (0u8..16)
+        .map(|id| {
+            Build {
+                src: ip("10.190.0.2"),
+                dst: ip("10.190.0.1"),
+                src_port: 9000,
+                dst_port: port,
+                ttl: 64,
+                id: u16::from(id),
+            }
+            .udp(&[id])
+        })
+        .collect();
+    let packets: Vec<_> = replies.iter().map(|reply| Packet::new(reply)).collect();
+    writer.blocking_send(&packets).unwrap();
+    let stats = writer.stats();
+    assert_eq!((stats.writes, stats.dropped), (16, 0));
+    assert_eq!(stats.calls, stats.writes);
+    for id in 0u8..16 {
+        let mut bytes = [0u8; 2];
+        assert_eq!(socket.recv(&mut bytes).unwrap(), 1);
+        assert_eq!(bytes[0], id);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "creates a TUN interface in the current network namespace"]
+fn adopts_packet_information_with_a_virtio_header_as_one_record() {
+    use std::os::fd::{AsRawFd, OwnedFd};
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/net/tun")
+        .unwrap();
+    // SAFETY: TUNSETIFF and TUNGETVNETHDRSZ take initialized writable arguments.
+    let virtio_len = unsafe {
+        let mut request: libc::ifreq = std::mem::zeroed();
+        request.ifr_ifru.ifru_flags = (libc::IFF_TUN | libc::IFF_VNET_HDR) as libc::c_short;
+        assert_eq!(
+            libc::ioctl(file.as_raw_fd(), libc::TUNSETIFF, &mut request),
+            0
+        );
+        let mut virtio_len = 0i32;
+        assert_eq!(
+            libc::ioctl(file.as_raw_fd(), libc::TUNGETVNETHDRSZ, &mut virtio_len),
+            0
+        );
+        usize::try_from(virtio_len).unwrap()
+    };
+    let duplicate = OwnedFd::from(file.try_clone().unwrap());
+    assert_eq!(
+        Tun::from_fd_with_packet_information(duplicate, false)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    let (device, queue) = Tun::from_fd(OwnedFd::from(file)).unwrap();
+    assert!(device.packet_information());
+    assert_eq!(device.offload(), fastun::Offload::default());
+    device.add_address(net("10.194.0.1/24")).unwrap();
+    device.set_up(true).unwrap();
+    let (mut reader, mut writer) = queue.split_with_capacity(1).unwrap();
+    let timeout = Some(Duration::from_secs(5));
+    reader.set_timeout(timeout);
+    writer.set_timeout(timeout);
+    let socket = std::net::UdpSocket::bind("10.194.0.1:0").unwrap();
+    socket.set_read_timeout(timeout).unwrap();
+    socket.send_to(b"record", "10.194.0.2:9000").unwrap();
+    let mut received = [0u8; 512];
+    loop {
+        let length = reader.blocking_recv_packet(&mut received).unwrap();
+        if received[..length].ends_with(b"record") {
+            assert_eq!(length, 4 + virtio_len + 20 + 8 + b"record".len());
+            assert_eq!(&received[2..4], &0x0800u16.to_be_bytes());
+            assert_eq!(received[4 + virtio_len] >> 4, 4);
+            break;
+        }
+    }
+    let reply = Build {
+        src: ip("10.194.0.2"),
+        dst: ip("10.194.0.1"),
+        src_port: 9000,
+        dst_port: socket.local_addr().unwrap().port(),
+        ttl: 64,
+        id: 1,
+    }
+    .udp(b"reply");
+    let mut prefix = vec![0u8; 4 + virtio_len];
+    prefix[2..4].copy_from_slice(&0x0800u16.to_be_bytes());
+    writer
+        .blocking_send_vectored(&[io::IoSlice::new(&prefix), io::IoSlice::new(&reply)])
+        .unwrap();
+    let length = socket.recv(&mut received).unwrap();
+    assert_eq!(&received[..length], b"reply");
+}
+
 /// A subnet that no device of this run had before, as its number. Android closes the TCP
 /// connections of an address a moment after the address goes with its device, and those of the
 /// next device with it when that device has the same address.
@@ -1202,7 +1347,7 @@ fn owner_group_and_more_queues() {
 
 /// A packet tunnel provider finds the utun interface that the system opened for its process
 /// among the process's descriptors. A process that made a utun interface itself has one too.
-#[cfg(target_vendor = "apple")]
+#[cfg(target_os = "macos")]
 #[test]
 #[ignore = "creates interfaces: run as root with --ignored"]
 fn finds_the_utun_interface_of_the_process() {
@@ -1229,7 +1374,7 @@ fn finds_the_utun_interface_of_the_process() {
 
 /// The receive buffer of a utun socket and the packets its interface queues for the reader are
 /// what the builder and the device say, the packets never more than fit the buffer.
-#[cfg(target_vendor = "apple")]
+#[cfg(target_os = "macos")]
 #[test]
 #[ignore = "creates interfaces: run as root with --ignored"]
 fn receive_buffer_and_pending_packets() {

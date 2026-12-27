@@ -15,8 +15,8 @@ pub enum Checksum {
         /// Where the checksum field is, from `start`: 16 for TCP, 6 for UDP.
         offset: u16,
     },
-    /// The checksums are complete and known to be right. Written to a Linux device, the kernel
-    /// does not check them again.
+    /// The caller vouches for the complete transport checksum, so the planner can coalesce
+    /// packets without recomputing it. The receiving stack may still validate the packet.
     Valid,
     /// The checksums are complete as far as anyone knows, but nobody has checked them. They are
     /// checked before a packet is joined with others.
